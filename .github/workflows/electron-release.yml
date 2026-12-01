@@ -786,29 +786,28 @@ jobs:
           VITE_APP_VERSION: ${{ needs.prepare.outputs.version }}
           VITE_STUDIO_RENDER_MODE: local
           NODE_OPTIONS: --max-old-space-size=6144
-        run: node scripts/build.mjs --win
+        # --dir: unsigned win-unpacked + sign bundle only. The NSIS installer is
+        # built on the signer Mac host so every PE inside it (ottermind.exe,
+        # uninstaller, elevate.exe, sidecars, dlls) gets signed, not just setup.exe.
+        run: node scripts/build.mjs --win --dir
 
-      - name: Upload artifacts to release
+      - name: Pack Windows sign bundle
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
-          for f in apps/desktop/dist/*.exe apps/desktop/dist/latest.yml; do
-            [ ! -f "$f" ] && continue
-            echo "Uploading: $(basename "$f")"
-            gh release upload "$TAG" "$f" -R "${{ env.PRIVATE_REPO }}" --clobber
-          done
+          tar -czf "win-sign-bundle-${TAG}.tgz" -C apps/desktop/dist win-sign-bundle
+          ls -lh "win-sign-bundle-${TAG}.tgz"
+          cat apps/desktop/dist/win-sign-bundle/manifest.json
 
-      - name: Upload unsigned Windows exe artifact
+      - name: Upload Windows sign bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: unsigned-windows-exe-${{ needs.prepare.outputs.tag }}
-          path: apps/desktop/dist/*.exe
+          name: win-sign-bundle-${{ needs.prepare.outputs.tag }}
+          path: win-sign-bundle-${{ needs.prepare.outputs.tag }}.tgz
           if-no-files-found: error
           retention-days: 3
 
-  # Stage the unsigned Windows installer somewhere the self-hosted signer can
+  # Stage the unsigned Windows sign bundle somewhere the self-hosted signer can
   # download reliably. The signer runner's GitHub path can be extremely slow,
   # while GitHub-hosted Windows -> R2 is fast and uses secrets already required
   # by the final upload job.
@@ -816,13 +815,13 @@ jobs:
     if: ${{ !contains(github.event.client_payload.tag || github.event.inputs.tag, 'beta') && needs.prepare.outputs.skip_win_sign != 'true' }}
     needs: [prepare, build-windows]
     runs-on: ubuntu-latest
-    name: Stage unsigned Windows exe to R2
+    name: Stage Windows sign bundle to R2
 
     steps:
-      - name: Download unsigned Windows exe artifact
+      - name: Download Windows sign bundle artifact
         uses: actions/download-artifact@v4
         with:
-          name: unsigned-windows-exe-${{ needs.prepare.outputs.tag }}
+          name: win-sign-bundle-${{ needs.prepare.outputs.tag }}
           path: unsigned
 
       - name: Install AWS CLI
@@ -833,7 +832,7 @@ jobs:
           sudo ./aws/install --update
           aws --version
 
-      - name: Upload unsigned exe to R2 staging
+      - name: Upload sign bundle to R2 staging
         shell: bash
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -848,208 +847,105 @@ jobs:
           TAG="${{ needs.prepare.outputs.tag }}"
           R2_BUCKET="${R2_BUCKET_NAME:-ottermind}"
           R2_ENDPOINT="${R2_ENDPOINT:-https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com}"
-          EXE_PATH="$(find unsigned -maxdepth 1 -type f -name '*.exe' | head -n 1)"
-          if [ -z "$EXE_PATH" ]; then
-            echo "::error::No unsigned exe artifact found"
+          BUNDLE_PATH="unsigned/win-sign-bundle-${TAG}.tgz"
+          if [ ! -f "$BUNDLE_PATH" ]; then
+            echo "::error::No Windows sign bundle artifact found"
             exit 1
           fi
 
-          EXE_NAME="$(basename "$EXE_PATH")"
-          KEY="electron/signing-staging/${TAG}/${EXE_NAME}"
+          KEY="electron/signing-staging/${TAG}/win-sign-bundle-${TAG}.tgz"
           DEST="s3://${R2_BUCKET}/${KEY}"
-          echo "Uploading unsigned exe to ${DEST}"
-          aws s3 cp "$EXE_PATH" "$DEST" \
+          echo "Uploading sign bundle to ${DEST}"
+          aws s3 cp "$BUNDLE_PATH" "$DEST" \
             --endpoint-url "$R2_ENDPOINT" \
-            --content-type "application/x-msdownload" \
+            --content-type "application/gzip" \
             --cache-control "no-cache, must-revalidate"
-          echo "UNSIGNED_EXE_URL=https://cdn.ottermind.ai/${KEY}" >> "$GITHUB_ENV"
+          echo "Staged sign bundle: https://cdn.ottermind.ai/${KEY}"
 
-      - name: Print staged unsigned exe URL
-        shell: bash
-        run: |
-          echo "Staged unsigned exe: ${UNSIGNED_EXE_URL}"
-
-  # -- Windows code signing (self-hosted runner with USB token) --
-  sign-windows:
+  # -- Windows sign + package (self-hosted runner, USB token on the Mac host) --
+  # jsign batch-signs every PE in win-unpacked, then electron-builder --prepackaged
+  # builds NSIS on the macOS host; its sign hook signs elevate.exe, the uninstaller
+  # and setup.exe, and latest.yml is generated from the signed installer.
+  # Must run on the macOS host (via SSH): inside the Linux container electron-builder
+  # would need Wine to extract the NSIS uninstaller.
+  sign-package-windows:
     # Skipped for beta tags, or when skip_win_sign is set (signer down) — in
-    # which case upload-r2 sees sign result != 'success' and drops the Windows
-    # assets, shipping macOS-only.
-    if: ${{ always() && !contains(github.event.client_payload.tag || github.event.inputs.tag, 'beta') && needs.prepare.outputs.skip_win_sign != 'true' && needs.build-windows.result == 'success' }}
+    # which case upload-r2 sees sign result != 'success' and keeps the previous
+    # Windows assets on the CDN, shipping macOS-only.
+    if: ${{ always() && !contains(github.event.client_payload.tag || github.event.inputs.tag, 'beta') && needs.prepare.outputs.skip_win_sign != 'true' && needs.build-windows.result == 'success' && needs.stage-windows-unsigned-r2.result == 'success' }}
     needs: [prepare, build-windows, stage-windows-unsigned-r2]
     runs-on: self-hosted
-    name: Sign Windows exe
-    # Windows is a required release asset. The self-hosted Mac Studio runner can
-    # be slow when downloading large GitHub artifacts/release assets, so keep
-    # the job budget long enough for the signer to complete instead of timing
-    # out before the USB-token signing step starts.
-    timeout-minutes: 180
+    name: Sign + package Windows installer
+    timeout-minutes: 120
+    env:
+      WORK_NAME: win-sign-${{ needs.prepare.outputs.tag }}-${{ github.run_id }}
+      # Host path of the container's /shared mount (same mapping sign.sh uses).
+      HOST_SHARED_DIR: /Users/chat2db/docker/github-runner/youclaw/shared
 
     steps:
       - name: Cleanup signer workspace
-        if: always()
         shell: bash
-        run: |
-          rm -rf unsigned yml-update
+        run: rm -rf bundle signed "/shared/${WORK_NAME}"
 
-      - name: Download Windows exe from release
+      - name: Download sign bundle
         shell: bash
         env:
           PIPELINE_GH_TOKEN: ${{ github.token }}
-          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
-          REPO="${{ env.PRIVATE_REPO }}"
-          mkdir -p unsigned
-          ARTIFACT_NAME="unsigned-windows-exe-${TAG}"
-          DOWNLOAD_TIMEOUT=180s
-          STAGED_BASE="https://cdn.ottermind.ai/electron/signing-staging/${TAG}"
-
-          echo "Trying R2 staged unsigned exe first"
-          if ASSET_NAME="$(timeout --kill-after=10s 30s env GH_TOKEN="$PRIVATE_REPO_TOKEN" \
-            gh api "repos/${REPO}/releases/tags/${TAG}" \
-              --jq '.assets[] | select(.name | endswith(".exe")) | select(.state == "uploaded") | .name' \
-            | head -n 1)" && [ -n "$ASSET_NAME" ]; then
-            for attempt in 1 2 3; do
-              rm -f unsigned/*.exe
-              STAGED_URL="${STAGED_BASE}/${ASSET_NAME}"
-              echo "Downloading staged unsigned exe from R2 (attempt ${attempt}/3): ${STAGED_URL}"
-              if timeout --kill-after=10s "$DOWNLOAD_TIMEOUT" curl -fL \
-                --connect-timeout 20 \
-                --max-time 170 \
-                --retry 2 \
-                --retry-delay 5 \
-                -o "unsigned/${ASSET_NAME}" \
-                "${STAGED_URL}"; then
-                if ls unsigned/*.exe >/dev/null 2>&1; then
-                  ls -lh unsigned
-                  exit 0
-                fi
-                echo "R2 staged download succeeded but no exe was found"
-              else
-                rc=$?
-                if [ $rc -eq 124 ]; then
-                  echo "R2 staged download timed out after ${DOWNLOAD_TIMEOUT} (attempt ${attempt})"
-                else
-                  echo "R2 staged download failed with exit ${rc} (attempt ${attempt})"
-                fi
-              fi
-              sleep $((attempt * 10))
-            done
-          else
-            echo "Could not resolve release exe name for R2 staged download; falling back"
-          fi
-
-          echo "Trying GitHub Release asset first"
+          NAME="win-sign-bundle-${TAG}.tgz"
+          URL="https://cdn.ottermind.ai/electron/signing-staging/${TAG}/${NAME}"
+          mkdir -p bundle
           for attempt in 1 2 3; do
-            rm -f unsigned/*.exe
-            echo "Resolving Windows exe release asset (attempt ${attempt}/3)"
-            set +e
-            ASSET_INFO="$(
-              timeout --kill-after=10s 30s env GH_TOKEN="$PRIVATE_REPO_TOKEN" \
-                gh api "repos/${REPO}/releases/tags/${TAG}" \
-                  --jq '.assets[] | select(.name | endswith(".exe")) | select(.state == "uploaded") | [.id, .name, .size] | @tsv' \
-                | head -n 1
-            )"
-            rc=$?
-            set -e
-            if [ $rc -ne 0 ] || [ -z "$ASSET_INFO" ]; then
-              echo "Release exe asset not available yet (exit=${rc}, attempt=${attempt})"
-              sleep $((attempt * 10))
-              continue
-            fi
-
-            ASSET_ID="$(printf '%s' "$ASSET_INFO" | cut -f1)"
-            ASSET_NAME="$(printf '%s' "$ASSET_INFO" | cut -f2)"
-            ASSET_SIZE="$(printf '%s' "$ASSET_INFO" | cut -f3)"
-            echo "Downloading release asset: ${ASSET_NAME} (${ASSET_SIZE} bytes), timeout=${DOWNLOAD_TIMEOUT}"
-            if timeout --kill-after=10s "$DOWNLOAD_TIMEOUT" curl -fL \
-              --connect-timeout 20 \
-              --max-time 170 \
-              --retry 2 \
-              --retry-delay 5 \
-              -H "Authorization: Bearer ${PRIVATE_REPO_TOKEN}" \
-              -H "Accept: application/octet-stream" \
-              -o "unsigned/${ASSET_NAME}" \
-              "https://api.github.com/repos/${REPO}/releases/assets/${ASSET_ID}"; then
-              if ls unsigned/*.exe >/dev/null 2>&1; then
-                ls -lh unsigned
-                exit 0
-              fi
-              echo "Release download succeeded but no exe was found"
-              rc=1
-            else
-              rc=$?
-            fi
-            echo "Release download failed with exit ${rc} (attempt ${attempt}/3)"
-            sleep $((attempt * 10))
-          done
-
-          echo "Release download failed; falling back to Actions artifact: ${ARTIFACT_NAME}"
-          for attempt in 1 2 3; do
-            rm -f unsigned/*.exe
-            echo "Downloading Actions artifact (attempt ${attempt}/3, timeout=${DOWNLOAD_TIMEOUT})"
-            if GH_TOKEN="$PIPELINE_GH_TOKEN" timeout "$DOWNLOAD_TIMEOUT" gh run download "${{ github.run_id }}" \
-              -R "${{ github.repository }}" \
-              --name "${ARTIFACT_NAME}" \
-              --dir unsigned; then
-              if ls unsigned/*.exe >/dev/null 2>&1; then
-                ls -lh unsigned
-                exit 0
-              fi
-              echo "Artifact download succeeded but no exe was found"
-            else
-              rc=$?
-              if [ $rc -eq 124 ]; then
-                echo "Artifact download timed out after ${DOWNLOAD_TIMEOUT} (attempt ${attempt})"
-              else
-                echo "Artifact download failed with exit ${rc} (attempt ${attempt})"
-              fi
+            echo "Downloading ${URL} (attempt ${attempt}/3)"
+            if timeout --kill-after=10s 600s curl -fL --connect-timeout 20 --retry 2 --retry-delay 5 -o "bundle/${NAME}" "$URL"; then
+              ls -lh bundle
+              exit 0
             fi
             sleep $((attempt * 10))
           done
-          echo "::error::Failed to download Windows exe"
-          exit 1
+          echo "R2 download failed; falling back to Actions artifact"
+          GH_TOKEN="$PIPELINE_GH_TOKEN" timeout 900s gh run download "${{ github.run_id }}" \
+            -R "${{ github.repository }}" --name "win-sign-bundle-${TAG}" --dir bundle
+          test -f "bundle/${NAME}"
 
       - name: Preflight signer host
         shell: bash
         run: |
-          command -v sign.sh
-          command -v timeout
           : "${HOST_USER:?HOST_USER is required on the self-hosted runner}"
           : "${STOREPASS:?STOREPASS is required on the self-hosted runner}"
           WINSIGN_DIR="${WINSIGN_DIR:-/Users/chat2db/docker/github-runner/winsign}"
-          echo "Checking signer host SSH and winsign files"
-          ssh -o BatchMode=yes \
-            -o ConnectTimeout=10 \
-            -o ServerAliveInterval=5 \
-            -o ServerAliveCountMax=2 \
-            -o StrictHostKeyChecking=no \
-            -i /ssh-key/id_rsa \
-            "${HOST_USER}@host.docker.internal" \
-            "java -version >/dev/null && test -f '${WINSIGN_DIR}/jsign-6.0.jar' && test -f '${WINSIGN_DIR}/hardwareToken.cfg'"
+          ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+            -o StrictHostKeyChecking=no -i /ssh-key/id_rsa "${HOST_USER}@host.docker.internal" \
+            "export PATH=/opt/homebrew/bin:\$PATH; test \"\$(uname)\" = Darwin && java -version >/dev/null 2>&1 && node --version && bun --version && openssl version && test -f '${WINSIGN_DIR}/jsign-6.0.jar' && test -f '${WINSIGN_DIR}/hardwareToken.cfg' && test -d '${HOST_SHARED_DIR}'"
 
-      - name: Sign exe with USB token
+      - name: Sign and package on signer host
         shell: bash
         run: |
-          EXE_PATH=$(find unsigned -maxdepth 1 -type f -name "*.exe" | head -1)
-          if [ -z "$EXE_PATH" ]; then
-            echo "::error::No unsigned exe found before signing"
-            exit 1
-          fi
-          echo "Signing: $EXE_PATH"
-          sign.sh "$EXE_PATH"
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          mkdir -p "/shared/${WORK_NAME}"
+          tar -xzf "bundle/win-sign-bundle-${TAG}.tgz" -C "/shared/${WORK_NAME}"
+          # PIN goes over stdin, never on a command line. win-sign-package.mjs trims it
+          # and never retries: wrong PINs count toward the USB token lockout.
+          printf '%s\n' "$STOREPASS" | ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 \
+            -o StrictHostKeyChecking=no -i /ssh-key/id_rsa "${HOST_USER}@host.docker.internal" \
+            "set -euo pipefail; export PATH=/opt/homebrew/bin:\$PATH; IFS= read -r STOREPASS; export STOREPASS; export WINSIGN_DIR='${WINSIGN_DIR:-/Users/chat2db/docker/github-runner/winsign}'; cd '${HOST_SHARED_DIR}/${WORK_NAME}'; node win-sign-bundle/project/scripts/win-sign-package.mjs win-sign-bundle"
+          mkdir -p signed
+          DIST="/shared/${WORK_NAME}/win-sign-bundle/project/dist"
+          cp "$DIST"/*.exe "$DIST"/*.exe.blockmap "$DIST"/latest.yml signed/
+          ls -lh signed
+          cat signed/latest.yml
 
-      - name: Upload signed exe to release
+      - name: Upload signed Windows assets to release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           REPO="${{ env.PRIVATE_REPO }}"
-          # Keep uploads bounded but allow the slow self-hosted runner link to finish.
           UPLOAD_TIMEOUT=45m
-          for f in unsigned/*.exe; do
-            [ ! -f "$f" ] && continue
+          for f in signed/*; do
             NAME=$(basename "$f")
             uploaded=0
             for attempt in 1 2 3; do
@@ -1057,12 +953,6 @@ jobs:
               if timeout "$UPLOAD_TIMEOUT" gh release upload "$TAG" "$f" -R "$REPO" --clobber; then
                 uploaded=1
                 break
-              fi
-              rc=$?
-              if [ $rc -eq 124 ]; then
-                echo "Upload timed out after ${UPLOAD_TIMEOUT} (attempt ${attempt})"
-              else
-                echo "Upload failed with exit ${rc} (attempt ${attempt})"
               fi
               sleep 10
             done
@@ -1072,41 +962,17 @@ jobs:
             fi
           done
 
-      - name: Update latest.yml with signed exe hash
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
-        run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          REPO="${{ env.PRIVATE_REPO }}"
-          gh release download "$TAG" -R "$REPO" --dir yml-update --pattern "latest.yml" --clobber || true
-          if [ ! -f yml-update/latest.yml ]; then
-            echo "No latest.yml found, skipping"
-            exit 0
-          fi
-          EXE_PATH=$(ls unsigned/*.exe | head -1)
-          EXE_NAME=$(basename "$EXE_PATH")
-          NEW_SHA=$(sha512sum "$EXE_PATH" | awk '{print $1}' | xxd -r -p | base64 -w0)
-          NEW_SIZE=$(stat -c%s "$EXE_PATH")
-          echo "Signed exe: $EXE_NAME, sha512: $NEW_SHA, size: $NEW_SIZE"
-          sed -i "/${EXE_NAME}/{n;s|sha512: .*|sha512: ${NEW_SHA}|;n;s|size: .*|size: ${NEW_SIZE}|}" yml-update/latest.yml
-          sed -i "/^path: ${EXE_NAME}/{ n; s|^sha512: .*|sha512: ${NEW_SHA}| }" yml-update/latest.yml
-          echo "=== Updated latest.yml ==="
-          cat yml-update/latest.yml
-          timeout 15m gh release upload "$TAG" yml-update/latest.yml -R "$REPO" --clobber
-          rm -rf yml-update
-
       - name: Cleanup
         if: always()
         shell: bash
-        run: rm -rf unsigned
+        run: rm -rf bundle signed "/shared/${WORK_NAME}"
 
   # -- Upload to Cloudflare R2 + Notify --
   upload-r2:
     # Ship macOS as long as mac builds succeed. Windows signing is optional and
     # may time out/fail; in that case skip Windows artifacts and publish macOS-only.
     if: ${{ !contains(github.event.client_payload.tag || github.event.inputs.tag, 'beta') && always() && needs.build-mac.result == 'success' }}
-    needs: [prepare, build-mac, build-windows, sign-windows]
+    needs: [prepare, build-mac, build-windows, sign-package-windows]
     runs-on: ubuntu-latest
     name: Upload to R2
 
@@ -1198,7 +1064,7 @@ jobs:
           VERSION="${{ needs.prepare.outputs.version }}"
           TAG="${{ needs.prepare.outputs.tag }}"
           CHANNEL="${{ env.CHANNEL }}"
-          SIGN_RESULT="${{ needs.sign-windows.result }}"
+          SIGN_RESULT="${{ needs.sign-package-windows.result }}"
           R2_BUCKET="${R2_BUCKET_NAME:-ottermind}"
           R2_ENDPOINT="${R2_ENDPOINT:-https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com}"
           PUBLIC_BASE="https://cdn.ottermind.ai"
@@ -1219,8 +1085,15 @@ jobs:
 
           echo "=== Channel: ${CHANNEL}, R2: ${R2_BASE} ==="
           echo "=== Clearing ${R2_LATEST}/ ==="
+          # Windows not signed this run: keep the previous Windows installer,
+          # blockmap and latest.yml on the CDN instead of leaving no Windows download.
+          WIN_KEEP=()
+          if [[ "$SIGN_RESULT" != "success" ]]; then
+            WIN_KEEP=(--exclude "*.exe" --exclude "*.exe.blockmap" --exclude "latest.yml")
+            echo "Windows signing result is ${SIGN_RESULT}: keeping previous Windows assets in latest/"
+          fi
           aws s3 rm "${R2_LATEST}/" \
-            --recursive \
+            --recursive "${WIN_KEEP[@]}" \
             --endpoint-url "${R2_ENDPOINT}" || true
 
           # 收集下载链接
@@ -1231,7 +1104,7 @@ jobs:
             if [[ "$NAME" == "latest-mac-arm64.yml" || "$NAME" == "latest-mac-x64.yml" ]]; then
               continue
             fi
-            if [[ "$SIGN_RESULT" != "success" && ( "$NAME" == *.exe || "$NAME" == "latest.yml" ) ]]; then
+            if [[ "$SIGN_RESULT" != "success" && ( "$NAME" == *.exe || "$NAME" == *.exe.blockmap || "$NAME" == "latest.yml" ) ]]; then
               echo "Skipping Windows asset because signing result is ${SIGN_RESULT}: $NAME"
               continue
             fi
@@ -1269,7 +1142,7 @@ jobs:
           CHANNEL="${{ env.CHANNEL }}"
           MAC="${{ needs.build-mac.result }}"
           WIN="${{ needs.build-windows.result }}"
-          SIGN="${{ needs.sign-windows.result }}"
+          SIGN="${{ needs.sign-package-windows.result }}"
           R2="${{ job.status }}"
           RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
