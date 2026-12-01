@@ -14,7 +14,7 @@ on:
         required: false
         default: "production"
       skip_win_sign:
-        description: "Skip Windows code signing (signer down). Ships macOS-only."
+        description: "Explicit macOS-only release. Keeps the current Windows version."
         type: boolean
         required: false
         default: false
@@ -25,7 +25,7 @@ permissions:
 
 concurrency:
   group: electron-release-${{ github.event.client_payload.tag || github.event.inputs.tag }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   TAG: ${{ github.event.client_payload.tag || github.event.inputs.tag }}
@@ -44,18 +44,27 @@ jobs:
     steps:
       - name: Extract version
         id: version
+        env:
+          RELEASE_TAG: ${{ env.TAG }}
         run: |
-          TAG="${{ env.TAG }}"
-          echo "TAG=${TAG}" >> $GITHUB_OUTPUT
-          echo "VERSION=${TAG#v}" >> $GITHUB_OUTPUT
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+            echo '::error::Invalid desktop tag'
+            exit 1
+          fi
+          case "$CHANNEL:$RELEASE_TAG" in
+            production:*-beta*|test:*-test|dev:*-dev) ;;
+            production:*)
+              [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1 ;;
+            *) echo '::error::Desktop tag and release channel do not match'; exit 1 ;;
+          esac
+          echo "TAG=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "VERSION=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Resolve flags
         id: flags
+        env:
+          SKIP_WINDOWS: ${{ github.event.client_payload.skip_win_sign || github.event.inputs.skip_win_sign }}
         run: |
-          # Normalize skip_win_sign across both triggers: repository_dispatch
-          # sends a JSON boolean in client_payload, workflow_dispatch a string.
-          # Render either to a bare string and compare in shell to avoid the
-          # GHA expression boolean/string coercion gotcha downstream.
-          RAW="${{ github.event.client_payload.skip_win_sign || github.event.inputs.skip_win_sign }}"
+          RAW="$SKIP_WINDOWS"
           if [ "$RAW" = "true" ]; then
             echo "SKIP_WIN_SIGN=true" >> $GITHUB_OUTPUT
           else
@@ -75,11 +84,15 @@ jobs:
           TAG="${{ needs.prepare.outputs.tag }}"
           VERSION="${{ needs.prepare.outputs.version }}"
           TITLE="Ottermind v${VERSION}"
-          IS_BETA=${{ contains(needs.prepare.outputs.tag, 'beta') }}
-          if [ "$IS_BETA" = "true" ]; then
-            gh release create "$TAG" -R "${{ env.PRIVATE_REPO }}" --title "$TITLE" --notes "" --draft --prerelease || echo "Release already exists"
+          if gh release view "$TAG" -R "$PRIVATE_REPO" >/dev/null 2>&1; then
+            exit 0
+          fi
+          if [[ "$TAG" == *beta* ]]; then
+            gh release create "$TAG" -R "$PRIVATE_REPO" --verify-tag --title "$TITLE" --notes '' --draft --prerelease
+          elif [[ "$CHANNEL" == production ]]; then
+            gh release create "$TAG" -R "$PRIVATE_REPO" --verify-tag --title "$TITLE" --notes '' --draft
           else
-            gh release create "$TAG" -R "${{ env.PRIVATE_REPO }}" --title "$TITLE" --notes "" --latest || echo "Release already exists"
+            gh release create "$TAG" -R "$PRIVATE_REPO" --verify-tag --title "$TITLE" --notes '' --latest
           fi
 
   # -- macOS builds --
@@ -805,6 +818,7 @@ jobs:
           name: win-sign-bundle-${{ needs.prepare.outputs.tag }}
           path: win-sign-bundle-${{ needs.prepare.outputs.tag }}.tgz
           if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
   # Stage the unsigned Windows sign bundle somewhere the self-hosted signer can
@@ -816,6 +830,8 @@ jobs:
     needs: [prepare, build-windows]
     runs-on: ubuntu-latest
     name: Stage Windows sign bundle to R2
+    outputs:
+      sha256: ${{ steps.stage.outputs.sha256 }}
 
     steps:
       - name: Download Windows sign bundle artifact
@@ -833,6 +849,7 @@ jobs:
           aws --version
 
       - name: Upload sign bundle to R2 staging
+        id: stage
         shell: bash
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -860,6 +877,8 @@ jobs:
             --endpoint-url "$R2_ENDPOINT" \
             --content-type "application/gzip" \
             --cache-control "no-cache, must-revalidate"
+          SHA256=$(sha256sum "$BUNDLE_PATH")
+          echo "sha256=${SHA256%% *}" >> "$GITHUB_OUTPUT"
           echo "Staged sign bundle: https://cdn.ottermind.ai/${KEY}"
 
   # -- Windows sign + package (self-hosted runner, USB token on the Mac host) --
@@ -869,20 +888,24 @@ jobs:
   # Must run on the macOS host (via SSH): inside the Linux container electron-builder
   # would need Wine to extract the NSIS uninstaller.
   sign-package-windows:
-    # Skipped for beta tags, or when skip_win_sign is set (signer down) — in
-    # which case upload-r2 sees sign result != 'success' and keeps the previous
-    # Windows assets on the CDN, shipping macOS-only.
+    # Beta and explicit macOS-only releases do not require Windows signing.
     if: ${{ always() && !contains(github.event.client_payload.tag || github.event.inputs.tag, 'beta') && needs.prepare.outputs.skip_win_sign != 'true' && needs.build-windows.result == 'success' && needs.stage-windows-unsigned-r2.result == 'success' }}
     needs: [prepare, build-windows, stage-windows-unsigned-r2]
     runs-on: self-hosted
     name: Sign + package Windows installer
     timeout-minutes: 120
+    outputs:
+      artifact_id: ${{ steps.signed.outputs.artifact-id }}
     env:
       WORK_NAME: win-sign-${{ needs.prepare.outputs.tag }}-${{ github.run_id }}
       # Host path of the container's /shared mount (same mapping sign.sh uses).
       HOST_SHARED_DIR: /Users/chat2db/docker/github-runner/youclaw/shared
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Cleanup signer workspace
         shell: bash
         run: rm -rf bundle signed "/shared/${WORK_NAME}"
@@ -891,23 +914,8 @@ jobs:
         shell: bash
         env:
           PIPELINE_GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          NAME="win-sign-bundle-${TAG}.tgz"
-          URL="https://cdn.ottermind.ai/electron/signing-staging/${TAG}/${NAME}"
-          mkdir -p bundle
-          for attempt in 1 2 3; do
-            echo "Downloading ${URL} (attempt ${attempt}/3)"
-            if timeout --kill-after=10s 600s curl -fL --connect-timeout 20 --retry 2 --retry-delay 5 -o "bundle/${NAME}" "$URL"; then
-              ls -lh bundle
-              exit 0
-            fi
-            sleep $((attempt * 10))
-          done
-          echo "R2 download failed; falling back to Actions artifact"
-          GH_TOKEN="$PIPELINE_GH_TOKEN" timeout 900s gh run download "${{ github.run_id }}" \
-            -R "${{ github.repository }}" --name "win-sign-bundle-${TAG}" --dir bundle
-          test -f "bundle/${NAME}"
+          BUNDLE_SHA256: ${{ needs.stage-windows-unsigned-r2.outputs.sha256 }}
+        run: bash scripts/download-windows-sign-bundle.sh
 
       - name: Preflight signer host
         shell: bash
@@ -937,44 +945,51 @@ jobs:
           ls -lh signed
           cat signed/latest.yml
 
-      - name: Upload signed Windows assets to release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
-        run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          REPO="${{ env.PRIVATE_REPO }}"
-          UPLOAD_TIMEOUT=45m
-          for f in signed/*; do
-            NAME=$(basename "$f")
-            uploaded=0
-            for attempt in 1 2 3; do
-              echo "Uploading: ${NAME} (attempt ${attempt}, timeout=${UPLOAD_TIMEOUT})"
-              if timeout "$UPLOAD_TIMEOUT" gh release upload "$TAG" "$f" -R "$REPO" --clobber; then
-                uploaded=1
-                break
-              fi
-              sleep 10
-            done
-            if [ $uploaded -ne 1 ]; then
-              echo "::error::Failed to upload ${NAME} after 3 attempts"
-              exit 1
-            fi
-          done
+      - name: Upload signed Windows artifact
+        id: signed
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows-${{ needs.prepare.outputs.tag }}
+          path: signed/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
       - name: Cleanup
         if: always()
         shell: bash
         run: rm -rf bundle signed "/shared/${WORK_NAME}"
 
+  verify-windows:
+    needs: [sign-package-windows]
+    runs-on: windows-latest
+    name: Verify Windows Authenticode
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign-package-windows.outputs.artifact_id }}
+          path: signed
+          merge-multiple: true
+      - name: Verify installer signature, publisher and timestamp
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath signed -File -Filter '*.exe')
+          if ($installers.Count -ne 1) { throw 'Expected exactly one signed Windows installer' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installers[0].FullName
+          if ($signature.Status -ne 'Valid') { throw "Invalid Authenticode signature: $($signature.StatusMessage)" }
+          $publisher = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+          if ($publisher -cne '爱獭科技（杭州）有限公司') { throw "Unexpected Windows publisher: $publisher" }
+          if ($null -eq $signature.TimeStamperCertificate) { throw 'Missing Authenticode timestamp' }
+
   # -- Upload to Cloudflare R2 + Notify --
   upload-r2:
-    # Ship macOS as long as mac builds succeed. Windows signing is optional and
-    # may time out/fail; in that case skip Windows artifacts and publish macOS-only.
-    if: ${{ !contains(github.event.client_payload.tag || github.event.inputs.tag, 'beta') && always() && needs.build-mac.result == 'success' }}
-    needs: [prepare, build-mac, build-windows, sign-package-windows]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && !contains(needs.prepare.outputs.tag, 'beta') }}
+    needs: [prepare, build-mac, build-windows, sign-package-windows, verify-windows]
     runs-on: ubuntu-latest
     name: Upload to R2
+    concurrency:
+      group: electron-publish-${{ github.event.client_payload.channel || github.event.inputs.channel || 'production' }}
+      cancel-in-progress: false
 
     steps:
       - name: Checkout
@@ -982,201 +997,96 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install AWS CLI
+      - name: Set up release tooling
         run: |
-          curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
-          unzip -q awscliv2.zip
-          sudo ./aws/install --update
-          aws --version
+          python3 -m venv "$RUNNER_TEMP/desktop-release"
+          "$RUNNER_TEMP/desktop-release/bin/pip" install PyYAML==6.0.2
+          echo "$RUNNER_TEMP/desktop-release/bin" >> "$GITHUB_PATH"
 
-      - name: Download release assets
+      - name: Verify release eligibility
+        id: eligibility
+        env:
+          MAC_RESULT: ${{ needs.build-mac.result }}
+          SIGN_RESULT: ${{ needs.sign-package-windows.result }}
+          VERIFY_RESULT: ${{ needs.verify-windows.result }}
+          MAC_ONLY: ${{ needs.prepare.outputs.skip_win_sign }}
+        run: python3 scripts/publish-electron-release.py eligibility
+
+      - name: Download macOS release assets
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
         run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          REPO="${{ env.PRIVATE_REPO }}"
-          mkdir -p assets
-          gh release download "$TAG" -R "$REPO" --dir assets --clobber
-          echo "=== Downloaded assets ==="
-          ls -la assets/
+          gh release download "$TAG" -R "$PRIVATE_REPO" --dir assets \
+            --pattern '*.dmg' --pattern '*-mac.zip' --pattern 'latest-mac-*.yml'
 
-      - name: Merge mac yml files
-        run: |
-          ARM=assets/latest-mac-arm64.yml
-          X64=assets/latest-mac-x64.yml
-          OUT=assets/latest-mac.yml
-          if [ ! -f "$ARM" ] || [ ! -f "$X64" ]; then
-            echo "Skip merge: missing one of the mac yml files"
-            exit 0
-          fi
-          python3 - <<'PY'
-          from pathlib import Path
+      - name: Download verified Windows artifact
+        if: steps.eligibility.outputs.windows == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign-package-windows.outputs.artifact_id }}
+          path: assets/windows
+          merge-multiple: true
 
-          arm = Path("assets/latest-mac-arm64.yml")
-          x64 = Path("assets/latest-mac-x64.yml")
-          out = Path("assets/latest-mac.yml")
-
-          def file_lines(path):
-              lines = path.read_text().splitlines()
-              collected = []
-              in_files = False
-              for line in lines:
-                  if line.startswith("files:"):
-                      in_files = True
-                      continue
-                  if in_files and line[:1].isalpha():
-                      break
-                  if in_files and line.strip():
-                      collected.append(line)
-              return collected
-
-          extra = file_lines(x64)
-          merged = []
-          in_files = False
-          inserted = False
-          for line in arm.read_text().splitlines():
-              if line.startswith("files:"):
-                  merged.append(line)
-                  in_files = True
-                  continue
-              if in_files and line[:1].isalpha():
-                  merged.extend(extra)
-                  inserted = True
-                  in_files = False
-              merged.append(line)
-          if in_files and not inserted:
-              merged.extend(extra)
-          out.write_text("\n".join(merged) + "\n")
-          PY
-          echo "=== Merged latest-mac.yml ==="
-          cat "$OUT"
-
-      - name: Upload assets to Cloudflare R2
+      - name: Upload verified Windows assets to GitHub Release
+        if: steps.eligibility.outputs.windows == 'true'
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
+        run: gh release upload "$TAG" -R "$PRIVATE_REPO" --clobber assets/windows/*.exe assets/windows/*.exe.blockmap assets/windows/latest.yml
+
+      - name: Upload and promote verified assets on Cloudflare R2
+        id: publish
+        env:
+          PUBLISH_WINDOWS: ${{ steps.eligibility.outputs.windows }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID || 'ceca1f645523189fea5ec3a1cab2326e' }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT || 'https://ceca1f645523189fea5ec3a1cab2326e.r2.cloudflarestorage.com' }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT || format('https://{0}.r2.cloudflarestorage.com', secrets.R2_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID || 'ceca1f645523189fea5ec3a1cab2326e') }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME || 'ottermind' }}
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          TAG="${{ needs.prepare.outputs.tag }}"
-          CHANNEL="${{ env.CHANNEL }}"
-          SIGN_RESULT="${{ needs.sign-package-windows.result }}"
-          R2_BUCKET="${R2_BUCKET_NAME:-ottermind}"
-          R2_ENDPOINT="${R2_ENDPOINT:-https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com}"
-          PUBLIC_BASE="https://cdn.ottermind.ai"
+        run: python3 scripts/publish-electron-release.py publish
 
-          if [ "$CHANNEL" = "dev" ]; then
-            R2_BASE="s3://${R2_BUCKET}/electron/dev/${TAG}"
-            R2_LATEST="s3://${R2_BUCKET}/electron/dev/latest"
-            DOWNLOAD_BASE="${PUBLIC_BASE}/electron/dev/latest"
-          elif [ "$CHANNEL" = "test" ]; then
-            R2_BASE="s3://${R2_BUCKET}/electron/test/${TAG}"
-            R2_LATEST="s3://${R2_BUCKET}/electron/test/latest"
-            DOWNLOAD_BASE="${PUBLIC_BASE}/electron/test/latest"
-          else
-            R2_BASE="s3://${R2_BUCKET}/electron/releases/${TAG}"
-            R2_LATEST="s3://${R2_BUCKET}/electron/releases/latest"
-            DOWNLOAD_BASE="${PUBLIC_BASE}/electron/releases/latest"
-          fi
+      - name: Publish production GitHub Release
+        if: env.CHANNEL == 'production'
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
+        run: gh release edit "$TAG" -R "$PRIVATE_REPO" --draft=false --latest
 
-          echo "=== Channel: ${CHANNEL}, R2: ${R2_BASE} ==="
-          echo "=== Clearing ${R2_LATEST}/ ==="
-          # Windows not signed this run: keep the previous Windows installer,
-          # blockmap and latest.yml on the CDN instead of leaving no Windows download.
-          WIN_KEEP=()
-          if [[ "$SIGN_RESULT" != "success" ]]; then
-            WIN_KEEP=(--exclude "*.exe" --exclude "*.exe.blockmap" --exclude "latest.yml")
-            echo "Windows signing result is ${SIGN_RESULT}: keeping previous Windows assets in latest/"
-          fi
-          aws s3 rm "${R2_LATEST}/" \
-            --recursive "${WIN_KEEP[@]}" \
-            --endpoint-url "${R2_ENDPOINT}" || true
-
-          # 收集下载链接
-          DOWNLOAD_LINKS=""
-          for f in assets/*; do
-            [ ! -f "$f" ] && continue
-            NAME=$(basename "$f")
-            if [[ "$NAME" == "latest-mac-arm64.yml" || "$NAME" == "latest-mac-x64.yml" ]]; then
-              continue
-            fi
-            if [[ "$SIGN_RESULT" != "success" && ( "$NAME" == *.exe || "$NAME" == *.exe.blockmap || "$NAME" == "latest.yml" ) ]]; then
-              echo "Skipping Windows asset because signing result is ${SIGN_RESULT}: $NAME"
-              continue
-            fi
-            echo "Uploading: $NAME"
-            CONTENT_TYPE=$(python3 -c 'import mimetypes, sys; print(mimetypes.guess_type(sys.argv[1])[0] or "application/octet-stream")' "$NAME")
-            CACHE_CONTROL="public, max-age=31536000, immutable"
-            if [[ "$NAME" == latest*.yml || "$NAME" == *.blockmap ]]; then
-              CACHE_CONTROL="no-cache, must-revalidate"
-            fi
-            aws s3 cp "$f" "${R2_BASE}/${NAME}" \
-              --endpoint-url "${R2_ENDPOINT}" \
-              --content-type "${CONTENT_TYPE}" \
-              --cache-control "${CACHE_CONTROL}"
-            aws s3 cp "$f" "${R2_LATEST}/${NAME}" \
-              --endpoint-url "${R2_ENDPOINT}" \
-              --content-type "${CONTENT_TYPE}" \
-              --cache-control "no-cache, must-revalidate"
-            # 收集安装包链接（dmg/exe/AppImage）
-            if [[ "$NAME" == *.dmg || "$NAME" == *.exe || "$NAME" == *.AppImage ]]; then
-              DOWNLOAD_LINKS="${DOWNLOAD_LINKS}\n- ${NAME}: ${DOWNLOAD_BASE}/${NAME}"
-            fi
-          done
-
-          echo "Upload complete: ${R2_LATEST}/"
-          echo "DOWNLOAD_LINKS<<EOF" >> $GITHUB_ENV
-          echo -e "$DOWNLOAD_LINKS" >> $GITHUB_ENV
-          echo "EOF" >> $GITHUB_ENV
-          echo "DOWNLOAD_BASE=${DOWNLOAD_BASE}" >> $GITHUB_ENV
-
-      - name: Prepare feishu message
+      - name: Prepare Feishu message
         if: always()
-        id: feishu
+        env:
+          MAC_RESULT: ${{ needs.build-mac.result }}
+          SIGN_RESULT: ${{ needs.sign-package-windows.result }}
+          VERIFY_RESULT: ${{ needs.verify-windows.result }}
+          PUBLISH_RESULT: ${{ steps.publish.outcome }}
+          PUBLISH_WINDOWS: ${{ steps.eligibility.outputs.windows }}
+          MAC_VERSION: ${{ steps.publish.outputs.mac_version }}
+          WINDOWS_VERSION: ${{ steps.publish.outputs.windows_version }}
         run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          CHANNEL="${{ env.CHANNEL }}"
-          MAC="${{ needs.build-mac.result }}"
-          WIN="${{ needs.build-windows.result }}"
-          SIGN="${{ needs.sign-package-windows.result }}"
-          R2="${{ job.status }}"
-          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          python3 - <<'PY'
+          import json
+          import os
 
-          MAC_ICON=$( [ "$MAC" = "success" ] && echo "✅" || echo "❌" )
-          WIN_ICON=$( [ "$WIN" = "success" ] && echo "✅" || echo "❌" )
-          SIGN_ICON=$( [ "$SIGN" = "success" ] && echo "✅" || echo "⏭️" )
-          R2_ICON=$( [ "$R2" = "success" ] && echo "✅" || echo "❌" )
-
-          # 构建飞书 post 消息 JSON
-          CONTENT="["
-          CONTENT+='[{"tag":"text","text":"macOS: '"$MAC_ICON"'  Windows: '"$WIN_ICON"'  签名: '"$SIGN_ICON"'  R2: '"$R2_ICON"'"}],'
-          CONTENT+='[{"tag":"text","text":" "}],'
-
-          # 添加下载链接（每个一行）
-          if [ -n "$DOWNLOAD_LINKS" ]; then
-            CONTENT+='[{"tag":"text","text":"📦 下载:"}],'
-            echo -e "$DOWNLOAD_LINKS" | while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              # 格式: "- filename: url"
-              FNAME=$(echo "$line" | sed 's/^- //' | cut -d: -f1)
-              FURL=$(echo "$line" | sed 's/^- [^:]*: //')
-              echo "LINK|${FNAME}|${FURL}"
-            done > /tmp/links.txt
-
-            while IFS='|' read -r _ fname furl; do
-              CONTENT+='[{"tag":"a","text":"'"$fname"'","href":"'"$furl"'"}],'
-            done < /tmp/links.txt
-          fi
-
-          CONTENT+='[{"tag":"text","text":" "}],'
-          CONTENT+='[{"tag":"text","text":"Actions: "},{"tag":"a","text":"#${{ github.run_number }}","href":"'"$RUN_URL"'"}]'
-          CONTENT+="]"
-
-          echo "FEISHU_CONTENT=${CONTENT}" >> $GITHUB_ENV
+          env = os.environ
+          summary = (f"macOS 构建 {env['MAC_RESULT']} | Windows 签名 {env['SIGN_RESULT']} "
+                     f"| 验签 {env['VERIFY_RESULT']} | R2 {env['PUBLISH_RESULT'] or 'skipped'}")
+          content = [[{"tag": "text", "text": summary}]]
+          if env["PUBLISH_RESULT"] == "success":
+              mode = "全平台" if env["PUBLISH_WINDOWS"] == "true" else "仅 macOS"
+              summary = f"{mode}发布 | 线上 macOS {env['MAC_VERSION']} | 线上 Windows {env['WINDOWS_VERSION']}"
+              content.append([{"tag": "text", "text": summary}])
+              channel = env["CHANNEL"]
+              path = "releases" if channel == "production" else channel
+              product = "ottermind" if channel == "production" else f"ottermind-{channel}"
+              base = f"https://cdn.ottermind.ai/electron/{path}/latest"
+              names = [f"{product}-{env['MAC_VERSION']}-{arch}.dmg" for arch in ("arm64", "x64")]
+              if env["PUBLISH_WINDOWS"] == "true":
+                  names.append(f"{product}-{env['WINDOWS_VERSION']}-setup.exe")
+              for name in names:
+                  content.append([{"tag": "a", "text": name, "href": f"{base}/{name}"}])
+          run_url = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
+          content.append([{"tag": "a", "text": "Actions", "href": run_url}])
+          with open(env["GITHUB_ENV"], "a") as output:
+              print(f"FEISHU_CONTENT={json.dumps(content)}", file=output)
+          PY
 
       - name: Notify Feishu
         if: always()
