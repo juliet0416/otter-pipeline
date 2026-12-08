@@ -1,18 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-installer="apps/desktop/dist/huixin_test_ottermind-${HUIXIN_VERSION}-arm64.dmg"
+variant="${HUIXIN_MAC_VARIANT:-test}"
+case "$variant" in
+  test)
+    app_name=huixin_test_ottermind
+    app_id=com.ottermind.huixin.test
+    origin=https://test.ottermind.cn
+    scheme=ottermind-huixin-test
+    helper_name='OtterDrive Test'
+    ;;
+  production)
+    app_name=汇芯ottermind
+    app_id=com.ottermind.enterprise.huixin
+    origin=https://huixin.ottermind.cn
+    scheme=ottermind
+    helper_name=OtterDrive
+    ;;
+  *) echo "Invalid Huixin Mac installer variant: $variant" >&2; exit 1 ;;
+esac
+installer="apps/desktop/dist/$app_name-${HUIXIN_VERSION}-arm64.dmg"
 test -s "$installer"
 mount="$(mktemp -d "$RUNNER_TEMP/huixin-installer.XXXXXX")"
 trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount"' EXIT
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$installer" >/dev/null
-app="$mount/huixin_test_ottermind.app"
-helper="$app/Contents/Helpers/OtterDrive Test.app"
-if [[ ! -d "$helper" ]]; then
+app="$mount/$app_name.app"
+helper="$app/Contents/Helpers/$helper_name.app"
+if [[ "$variant" == test && ! -d "$helper" ]]; then
   helper="$app/Contents/Helpers/OtterDrive.app"
 fi
 extension="$helper/Contents/PlugIns/OtterDriveFileProvider.appex"
-app_id=com.ottermind.huixin.test
 host_id="$app_id.drive-host"
 
 verify_signature() {
@@ -32,7 +49,12 @@ test "$(plutil -extract CFBundleIdentifier raw -o - "$helper/Contents/Info.plist
 test "$(plutil -extract CFBundleIdentifier raw -o - "$extension/Contents/Info.plist")" = "$host_id.file-provider"
 test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = "$app_id"
 test "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = "$HUIXIN_VERSION"
-test "$(plutil -extract CFBundleURLTypes json -o - "$app/Contents/Info.plist" | jq -c '[.[].CFBundleURLSchemes[]]')" = '["ottermind-huixin-test"]'
+test "$(plutil -extract CFBundleURLTypes json -o - "$app/Contents/Info.plist" | jq -r '.[].CFBundleURLSchemes[]')" = "$scheme"
+if [[ "$variant" == production ]]; then
+  test "$(plutil -extract CFBundleDisplayName raw -o - "$app/Contents/Info.plist")" = "$app_name"
+  test "$(plutil -extract CFBundleDisplayName raw -o - "$helper/Contents/Info.plist")" = "$helper_name"
+  test "$(plutil -extract CFBundleDisplayName raw -o - "$extension/Contents/Info.plist")" = "$helper_name"
+fi
 executable="$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
 test "$(lipo -archs "$app/Contents/MacOS/$executable")" = arm64
 test ! -e "$app/Contents/Resources/app-update.yml"
@@ -58,12 +80,16 @@ for path in CommandLine.arguments.dropFirst(2) {
 }
 SWIFT
 
-node --input-type=commonjs - "$app/Contents/Resources/app.asar" <<'NODE'
+node --input-type=commonjs - "$app/Contents/Resources/app.asar" "$origin" "$scheme" "$variant" <<'NODE'
 const assert = require('node:assert/strict');
 const asar = require('@electron/asar');
-const archive = process.argv[2];
+const [archive, origin, scheme, variant] = process.argv.slice(2);
 const pkg = JSON.parse(asar.extractFile(archive, 'package.json'));
 const main = asar.extractFile(archive, pkg.main.replace(/^\.\//, '')).toString('utf8');
-assert(main.includes('https://test.ottermind.cn'), 'Packaged main process must target the Huixin test server');
-assert(main.includes('ottermind-huixin-test'), 'Packaged main process must use the Huixin protocol');
+assert(main.includes(origin), 'Packaged main process must target the expected Huixin server');
+assert(main.includes(scheme), 'Packaged main process must use the expected desktop protocol');
+if (variant === 'production') {
+  assert(main.includes('ottermind-huixin'), 'Huixin production must have its own local profile');
+  assert(!main.includes('https://test.ottermind.cn'), 'Huixin production must not embed the Huixin test origin');
+}
 NODE

@@ -4,10 +4,15 @@ set -euo pipefail
 umask 077
 temp="$(mktemp -d "$RUNNER_TEMP/huixin-signing.XXXXXX")"
 trap 'rm -rf "$temp"' EXIT
-keychain="$RUNNER_TEMP/huixin-test-signing.keychain"
+variant="${HUIXIN_MAC_VARIANT:-test}"
+case "$variant" in
+  test) host_id=com.ottermind.huixin.test.drive-host ;;
+  production) host_id=com.ottermind.enterprise.huixin.drive-host ;;
+  *) echo "Invalid Huixin Mac signing variant: $variant" >&2; exit 1 ;;
+esac
+keychain="$RUNNER_TEMP/huixin-$variant-signing.keychain"
 password="$(openssl rand -base64 24)"
 p12="$temp/developer-id.p12"
-host_id=com.ottermind.huixin.test.drive-host
 profiles_dir="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 
 printf '%s' "$MAC_CERTS" | base64 --decode > "$p12"
