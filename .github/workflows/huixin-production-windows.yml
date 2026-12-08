@@ -146,7 +146,7 @@ jobs:
           trap 'rm -rf -- "$scratch"' EXIT
           file="$scratch/$INSTALLER"
           gh api -H 'Accept: application/octet-stream' "repos/$SOURCE_REPO/releases/assets/$UNSIGNED_ID" > "$file"
-          printf '%s  %s\n' "$UNSIGNED_SHA" "$file" | sha256sum --check
+          printf '%s  %s\n' "$UNSIGNED_SHA" "$file" | sha256sum -c -
           env -u GH_TOKEN sign.sh "$file"
           digest="$(sha256sum "$file" | cut -d' ' -f1)"
           [[ "$digest" != "$UNSIGNED_SHA" ]]
@@ -197,7 +197,7 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "repos/$SOURCE_REPO/releases/assets/$id" >> "$file"
             printf '%s\n' "$id" >> "$part_list"
           done
-          printf '%s  %s\n' "$SIGNED_SHA" "$file" | sha256sum --check
+          printf '%s  %s\n' "$SIGNED_SHA" "$file" | sha256sum -c -
       - name: Verify Authenticode and timestamp
         shell: pwsh
         run: |
@@ -219,7 +219,7 @@ jobs:
           tag="$(jq -er 'select(.draft)|.tag_name' <<< "$release")"
           [[ "$tag" == "huixin-production-windows-v$HUIXIN_VERSION-$GITHUB_RUN_ID-"* ]]
           file="signed/$INSTALLER"
-          printf '%s  %s\n' "$SIGNED_SHA" "$file" | sha256sum --check
+          printf '%s  %s\n' "$SIGNED_SHA" "$file" | sha256sum -c -
           gh release upload "$tag" "$file" -R "$SOURCE_REPO" --clobber
           release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
           jq -e --arg name "$INSTALLER" --arg hash "sha256:$SIGNED_SHA" \
