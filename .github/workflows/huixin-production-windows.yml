@@ -198,6 +198,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.sign.outputs.envelope }}
           path: sealed
+          merge-multiple: true
       - name: Unseal and verify signed bytes
         shell: bash
         env:
