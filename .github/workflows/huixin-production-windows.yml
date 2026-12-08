@@ -122,10 +122,15 @@ jobs:
     timeout-minutes: 65
     outputs:
       sha256: ${{ steps.sign.outputs.sha256 }}
-      parts: ${{ steps.sign.outputs.parts }}
-      prefix: ${{ steps.sign.outputs.prefix }}
+      envelope: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Sign and return the installer in bounded parts
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Sign installer and seal it for transport
         id: sign
         shell: bash
         env:
@@ -150,18 +155,29 @@ jobs:
           env -u GH_TOKEN sign.sh "$file"
           digest="$(sha256sum "$file" | cut -d' ' -f1)"
           [[ "$digest" != "$UNSIGNED_SHA" ]]
-          prefix="candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-part-"
-          split -b 24m -d -a 3 "$file" "$scratch/$prefix"
-          pieces=("$scratch/$prefix"*)
-          export tag
-          printf '%s\0' "${pieces[@]}" | xargs -0 -P 4 -n 1 bash -c '
-            set -euo pipefail
-            for attempt in 1 2 3; do
-              if timeout 300s gh release upload "$tag" "$1" -R "$SOURCE_REPO" --clobber; then exit 0; fi
-            done
-            exit 1
-          ' _
-          printf 'sha256=%s\nparts=%s\nprefix=%s\n' "$digest" "${#pieces[@]}" "$prefix" >> "$GITHUB_OUTPUT"
+          encrypted="$RUNNER_TEMP/huixin-sealed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.bin"
+          key="$scratch/transport.key"
+          node scripts/huixin-windows-transport.mjs encrypt "$file" "$encrypted" "$key"
+          # Only the private source repository holds the per-run key.
+          jq -n --arg commit "$HUIXIN_SOURCE_SHA" --arg run "$GITHUB_RUN_ID" \
+            --arg sha256 "$digest" --rawfile key "$key" \
+            '{body:({commit:$commit,run:$run,sha256:$sha256,key:$key}|tojson)}' \
+            | gh api --silent -X PATCH "repos/$SOURCE_REPO/releases/$RELEASE_ID" --input -
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'path=%s\n' "$encrypted" >> "$GITHUB_OUTPUT"
+      - name: Return the encrypted installer
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: huixin-production-sealed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.sign.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Clean up encrypted transport on signer
+        if: always() && steps.sign.outputs.path != ''
+        shell: bash
+        run: rm -f -- "$RUNNER_TEMP/huixin-sealed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.bin"
 
   verify:
     needs: [build, sign]
@@ -171,32 +187,41 @@ jobs:
       RELEASE_ID: ${{ needs.build.outputs.release_id }}
       UNSIGNED_ID: ${{ needs.build.outputs.asset_id }}
       SIGNED_SHA: ${{ needs.sign.outputs.sha256 }}
-      PART_COUNT: ${{ needs.sign.outputs.parts }}
-      PART_PREFIX: ${{ needs.sign.outputs.prefix }}
     steps:
-      - name: Reassemble and verify signed bytes
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign.outputs.envelope }}
+          path: sealed
+      - name: Unseal and verify signed bytes
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$SIGNED_SHA" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$PART_COUNT" =~ ^[1-9][0-9]?$ && "$PART_PREFIX" =~ ^candidate-[0-9]+-[0-9]+-part-$ ]]
-          [[ "$PART_PREFIX" == "candidate-$GITHUB_RUN_ID-"* ]]
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
           release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
           tag="$(jq -er 'select(.draft)|.tag_name' <<< "$release")"
           [[ "$tag" == "huixin-production-windows-v$HUIXIN_VERSION-$GITHUB_RUN_ID-"* ]]
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f -- "$key"' EXIT
+          jq -er --arg commit "$HUIXIN_SOURCE_SHA" --arg run "$GITHUB_RUN_ID" \
+            --arg digest "$SIGNED_SHA" \
+            '.body|fromjson|select(.commit==$commit and .run==$run and .sha256==$digest)|.key' \
+            <<< "$release" > "$key"
+          shopt -s nullglob
+          envelopes=(sealed/huixin-sealed-"$GITHUB_RUN_ID"-*.bin)
+          (( ${#envelopes[@]} == 1 ))
           mkdir signed
-          part_list="$PWD/signed/part-ids.txt"
           file="signed/$INSTALLER"
-          for ((part=0; part<PART_COUNT; part++)); do
-            name="$(printf '%s%03d' "$PART_PREFIX" "$part")"
-            id="$(jq -er --arg name "$name" '.assets[]|select(.name==$name and .state=="uploaded")|.id' <<< "$release")"
-            [[ "$id" =~ ^[0-9]+$ ]]
-            gh api -H 'Accept: application/octet-stream' "repos/$SOURCE_REPO/releases/assets/$id" >> "$file"
-            printf '%s\n' "$id" >> "$part_list"
-          done
+          node scripts/huixin-windows-transport.mjs decrypt "${envelopes[0]}" "$file" "$key"
           printf '%s  %s\n' "$SIGNED_SHA" "$file" | sha256sum -c -
       - name: Verify Authenticode and timestamp
         shell: pwsh
@@ -227,8 +252,8 @@ jobs:
           while read -r id; do
             [[ "$id" =~ ^[0-9]+$ ]]
             gh api -X DELETE "repos/$SOURCE_REPO/releases/assets/$id"
-          done < <(jq -r --arg name "unsigned-$INSTALLER" --arg prefix "candidate-$GITHUB_RUN_ID-" \
-            '.assets[]|select(.name==$name or (.name|startswith($prefix)))|.id' <<< "$release")
+          done < <(jq -r --argjson unsigned "$UNSIGNED_ID" --arg name "unsigned-$INSTALLER" \
+            '.assets[]|select(.id==$unsigned and .name==$name)|.id' <<< "$release")
           notes="$(printf 'Source commit `%s`\n\nProduction origin %s\n\nInstaller SHA-256 `%s`\n' \
             "$HUIXIN_SOURCE_SHA" "$HUIXIN_ORIGIN" "$SIGNED_SHA")"
           url="$(gh api -X PATCH "repos/$SOURCE_REPO/releases/$RELEASE_ID" \
