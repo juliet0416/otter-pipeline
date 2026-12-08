@@ -7,7 +7,10 @@ mount="$(mktemp -d "$RUNNER_TEMP/huixin-installer.XXXXXX")"
 trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount"' EXIT
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$installer" >/dev/null
 app="$mount/huixin_test_ottermind.app"
-helper="$app/Contents/Helpers/OtterDrive.app"
+helper="$app/Contents/Helpers/OtterDrive Test.app"
+if [[ ! -d "$helper" ]]; then
+  helper="$app/Contents/Helpers/OtterDrive.app"
+fi
 extension="$helper/Contents/PlugIns/OtterDriveFileProvider.appex"
 app_id=com.ottermind.huixin.test
 host_id="$app_id.drive-host"
