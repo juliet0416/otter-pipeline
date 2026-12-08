@@ -22,4 +22,7 @@ if (!existsSync(license)) {
 const desktopPackage = resolve('apps/desktop/package.json');
 const pkg = JSON.parse(readFileSync(desktopPackage, 'utf8'));
 pkg.version = process.env.HUIXIN_VERSION;
+if (process.env.HUIXIN_WINDOWS_PRODUCTION === '1') {
+  pkg.name = 'ottermind-huixin';
+}
 writeFileSync(desktopPackage, JSON.stringify(pkg, null, 2) + '\n');
