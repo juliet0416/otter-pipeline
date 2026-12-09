@@ -1,5 +1,5 @@
 name: Huixin Production macOS Build
-run-name: Huixin Production Mac v${{ inputs.version }} @ ${{ inputs.source_sha }}
+run-name: Huixin Production Mac v${{ inputs.version }} ${{ inputs.arch }} @ ${{ inputs.source_sha }}
 
 on:
   workflow_dispatch:
@@ -8,6 +8,14 @@ on:
         description: Full commit SHA reachable from enterprise
         required: true
         type: string
+      arch:
+        description: Installer architecture
+        required: true
+        type: choice
+        default: arm64
+        options:
+          - arm64
+          - x64
       version:
         description: Huixin production installer version (major.minor.patch)
         required: true
@@ -17,22 +25,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: huixin-production-macos-${{ inputs.version }}
+  group: huixin-production-macos-${{ inputs.version }}-${{ inputs.arch }}
   cancel-in-progress: false
 
 env:
   SOURCE_REPO: OtterMind/ottermind
   HUIXIN_SOURCE_SHA: ${{ inputs.source_sha }}
   HUIXIN_VERSION: ${{ inputs.version }}
+  HUIXIN_ARCH: ${{ inputs.arch }}
   HUIXIN_MAC_VARIANT: production
   HUIXIN_ORIGIN: https://huixin.ottermind.cn
-  INSTALLER: apps/desktop/dist/汇芯ottermind-${{ inputs.version }}-arm64.dmg
+  INSTALLER: apps/desktop/dist/汇芯ottermind-${{ inputs.version }}-${{ inputs.arch }}.dmg
 
 jobs:
   build-mac:
-    name: Build and notarize Apple Silicon installer
+    name: Build and notarize ${{ inputs.arch }} installer
     if: github.repository == 'juliet0416/otter-pipeline' && github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - name: Check out pipeline scripts
@@ -70,7 +79,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HUIXIN_SOURCE_SHA"
-          test "$(uname -m)" = arm64
+          case "$HUIXIN_ARCH" in
+            arm64) test "$(uname -m)" = arm64 ;;
+            x64) test "$(uname -m)" = x86_64 ;;
+            *) echo "Unsupported installer architecture" >&2; exit 1 ;;
+          esac
           grep -Fxq "PUBLIC_URL=$HUIXIN_ORIGIN" scripts/enterprise-deploy/production.public.env
           grep -Fxq 'VITE_DESKTOP_SCHEME=ottermind' .env.production
           node -e "if (!require('./apps/desktop/package.json').scripts['build:mac:huixin-production']) process.exit(1)"
@@ -148,7 +161,12 @@ jobs:
           NOTARIZE: 'false'
           VITE_APP_VERSION: ${{ inputs.version }}
           NODE_OPTIONS: --max-old-space-size=6144
-        run: bun run build:mac:huixin-production
+        run: |
+          if [[ "$HUIXIN_ARCH" == x64 ]]; then
+            bun run build:mac:huixin-production:x64
+          else
+            bun run build:mac:huixin-production
+          fi
 
       - name: Verify app and extension inside installer
         working-directory: source
@@ -181,9 +199,9 @@ jobs:
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
           installer="$INSTALLER"
           digest="$(shasum -a 256 "$installer" | awk '{print $1}')"
-          tag="huixin-production-mac-v${HUIXIN_VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tag="huixin-production-mac-v${HUIXIN_VERSION}-${HUIXIN_ARCH}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           notes="$(printf 'Source commit `%s`\n\nInstaller SHA-256 `%s`\n' "$HUIXIN_SOURCE_SHA" "$digest")"
           url="$(gh release create "$tag" "$installer" --repo "$SOURCE_REPO" \
             --draft --prerelease --latest=false --target "$HUIXIN_SOURCE_SHA" \
-            --title "汇芯ottermind ${HUIXIN_VERSION}" --notes "$notes")"
+            --title "汇芯ottermind ${HUIXIN_VERSION} ${HUIXIN_ARCH}" --notes "$notes")"
           printf 'Installer available in the [private draft release](%s).\n' "$url" >> "$GITHUB_STEP_SUMMARY"

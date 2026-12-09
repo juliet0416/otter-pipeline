@@ -19,7 +19,13 @@ case "$variant" in
     ;;
   *) echo "Invalid Huixin Mac installer variant: $variant" >&2; exit 1 ;;
 esac
-installer="apps/desktop/dist/$app_name-${HUIXIN_VERSION}-arm64.dmg"
+arch="${HUIXIN_ARCH:-arm64}"
+case "$arch" in
+  arm64) native_arch=arm64 ;;
+  x64) native_arch=x86_64 ;;
+  *) echo "Invalid Huixin Mac architecture: $arch" >&2; exit 1 ;;
+esac
+installer="apps/desktop/dist/$app_name-${HUIXIN_VERSION}-$arch.dmg"
 test -s "$installer"
 mount="$(mktemp -d "$RUNNER_TEMP/huixin-installer.XXXXXX")"
 trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount"' EXIT
@@ -44,6 +50,8 @@ verify_signature "$installer"
 codesign --verify --strict --deep "$app"
 for bundle in "$app" "$helper" "$extension"; do
   verify_signature "$bundle"
+  executable="$(plutil -extract CFBundleExecutable raw -o - "$bundle/Contents/Info.plist")"
+  test "$(lipo -archs "$bundle/Contents/MacOS/$executable")" = "$native_arch"
 done
 test "$(plutil -extract CFBundleIdentifier raw -o - "$helper/Contents/Info.plist")" = "$host_id"
 test "$(plutil -extract CFBundleIdentifier raw -o - "$extension/Contents/Info.plist")" = "$host_id.file-provider"
@@ -55,8 +63,6 @@ if [[ "$variant" == production ]]; then
   test "$(plutil -extract CFBundleDisplayName raw -o - "$helper/Contents/Info.plist")" = "$helper_name"
   test "$(plutil -extract CFBundleDisplayName raw -o - "$extension/Contents/Info.plist")" = "$helper_name"
 fi
-executable="$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
-test "$(lipo -archs "$app/Contents/MacOS/$executable")" = arm64
 test ! -e "$app/Contents/Resources/app-update.yml"
 
 # Let Security.framework decode the signed entitlements on both XML and DER builds.
