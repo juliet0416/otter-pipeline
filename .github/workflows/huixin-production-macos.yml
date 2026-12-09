@@ -41,7 +41,7 @@ jobs:
   build-mac:
     name: Build and notarize ${{ inputs.arch }} installer
     if: github.repository == 'juliet0416/otter-pipeline' && github.ref == 'refs/heads/main'
-    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: ${{ inputs.arch == 'x64' && 'macos-26-intel' || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - name: Check out pipeline scripts
@@ -79,6 +79,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HUIXIN_SOURCE_SHA"
+          xcodebuild -version
+          xcode_major="$(xcodebuild -version | awk '/^Xcode / {split($2, parts, "."); print parts[1]}')"
+          test "$xcode_major" -ge 26
           case "$HUIXIN_ARCH" in
             arm64) test "$(uname -m)" = arm64 ;;
             x64) test "$(uname -m)" = x86_64 ;;
