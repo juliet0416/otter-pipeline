@@ -157,7 +157,7 @@ def version_key(manifest):
     return tuple(map(int, entry[1].split(b".")))
 
 
-def publish(version, bucket, conflict, missing):
+def publish(version, bucket, server_error, missing):
     requested = tuple(map(int, version.split(".")))
     current = [read_site_manifest(), read_oss_manifest(bucket, missing)]
     if any(requested < version_key(item) for item in current if item is not None):
@@ -179,7 +179,9 @@ def publish(version, bucket, conflict, missing):
                 "x-oss-object-acl": "public-read",
                 "x-oss-forbid-overwrite": "true",
             })
-        except conflict:
+        except server_error as error:
+            if error.status != 409 or error.code not in ("FileAlreadyExists", "ObjectAlreadyExists"):
+                raise
             try:
                 verify_download(url, expected)
             except HTTPError as error:
@@ -226,7 +228,7 @@ def main():
         parser.error("Missing Huixin download bucket OSS credentials")
     auth = oss2.ProviderAuthV4(EnvironmentVariableCredentialsProvider())
     bucket = oss2.Bucket(auth, ENDPOINT, BUCKET, region="cn-beijing", connect_timeout=60)
-    publish(version, bucket, oss2.exceptions.ObjectAlreadyExists, oss2.exceptions.NoSuchKey)
+    publish(version, bucket, oss2.exceptions.ServerError, oss2.exceptions.NoSuchKey)
 
 
 if __name__ == "__main__":
