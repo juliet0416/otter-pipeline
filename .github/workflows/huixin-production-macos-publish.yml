@@ -1,0 +1,60 @@
+name: Huixin Production macOS OSS Publish
+run-name: Publish Huixin Mac v${{ inputs.version }} to OSS
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Installer version (major.minor.patch)
+        required: true
+        type: string
+      arm64_run:
+        description: Successful Huixin Production macOS build run ID for Apple Silicon
+        required: true
+        type: string
+      x64_run:
+        description: Successful Huixin Production macOS build run ID for Intel
+        required: true
+        type: string
+      verify_only:
+        description: Verify both private installers without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: huixin-production-macos-oss
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'juliet0416/otter-pipeline' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      HUIXIN_VERSION: ${{ inputs.version }}
+      HUIXIN_ARM64_RUN: ${{ inputs.arm64_run }}
+      HUIXIN_X64_RUN: ${{ inputs.x64_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify the two signed private release assets
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
+          PIPELINE_GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish-huixin-mac.py stage
+      - name: Publish installers and switch the Mac download manifest
+        if: inputs.verify_only == false
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.HUIXIN_DOWNLOAD_OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.HUIXIN_DOWNLOAD_OSS_ACCESS_KEY_SECRET }}
+        run: |
+          python -m pip install oss2==2.19.1
+          python scripts/publish-huixin-mac.py publish
