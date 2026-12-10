@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 PIPELINE = "juliet0416/otter-pipeline"
@@ -170,21 +171,36 @@ def publish(version, bucket, conflict, missing):
         if not matches(path, expected["size"], expected["sha256"]):
             raise ValueError(f"Staged installer changed: {path}")
         key = f"{version_prefix}/{path.name}"
+        url = f"{PUBLIC}/{key}"
         try:
             bucket.put_object_from_file(key, str(path), headers={
                 "Cache-Control": "public, max-age=31536000, immutable",
                 "Content-Type": "application/x-apple-diskimage",
+                "x-oss-object-acl": "public-read",
                 "x-oss-forbid-overwrite": "true",
             })
         except conflict:
-            # A rerun can only reuse this object when its downloaded bytes match.
-            pass
-        url = f"{PUBLIC}/{key}"
-        verify_download(url, expected)
+            try:
+                verify_download(url, expected)
+            except HTTPError as error:
+                if error.code != 403:
+                    raise
+                # An interrupted release may have left a private object at this version.
+                existing = bucket.get_object(key)
+                if existing.content_length != expected["size"] or sha256(existing) != expected["sha256"]:
+                    raise ValueError(f"Existing OSS object does not match the signed installer: {key}")
+                bucket.put_object_acl(key, "public-read")
+                verify_download(url, expected)
+        else:
+            verify_download(url, expected)
         lines.append(f"  - url: {url}")
 
     body = ("\n".join(lines) + "\n").encode()
-    headers = {"Cache-Control": "no-cache, must-revalidate", "Content-Type": "text/yaml; charset=utf-8"}
+    headers = {
+        "Cache-Control": "no-cache, must-revalidate",
+        "Content-Type": "text/yaml; charset=utf-8",
+        "x-oss-object-acl": "public-read",
+    }
     bucket.put_object(f"{version_prefix}/latest-mac.yml", body, headers=headers)
     bucket.put_object(LATEST, body, headers=headers)
     if read_oss_manifest(bucket, missing) != body or read_site_manifest() != body:
