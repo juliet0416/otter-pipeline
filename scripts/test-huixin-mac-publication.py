@@ -18,7 +18,8 @@ class NoSuchKey(Exception):
 
 
 class AlreadyExists(Exception):
-    pass
+    status = 409
+    code = "FileAlreadyExists"
 
 
 class PublicationTests(TestCase):
@@ -84,6 +85,16 @@ class PublicationTests(TestCase):
                 publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
         self.bucket.put_object_acl.assert_not_called()
         self.bucket.put_object.assert_not_called()
+
+    def test_unexpected_conflict_is_not_treated_as_existing_object(self):
+        error = AlreadyExists()
+        error.code = "UnrelatedConflict"
+        self.bucket.put_object_from_file.side_effect = error
+        with patch.object(publisher, "read_site_manifest", return_value=b"version: 1.0.1\n"), \
+             patch.object(publisher, "read_oss_manifest", return_value=None):
+            with self.assertRaises(AlreadyExists):
+                publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
+        self.bucket.put_object_acl.assert_not_called()
 
     def test_checksum_failure_keeps_latest_unchanged(self):
         self.bucket.put_object_from_file.side_effect = AlreadyExists
