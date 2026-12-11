@@ -91,7 +91,7 @@ jobs:
             *) echo "Unsupported installer architecture" >&2; exit 1 ;;
           esac
           grep -Fxq "PUBLIC_URL=$HUIXIN_ORIGIN" scripts/enterprise-deploy/production.public.env
-          grep -Fxq 'VITE_DESKTOP_SCHEME=ottermind' .env.production
+          # Studio defaults to ottermind; the installer verification checks the packaged scheme.
           node -e "if (!require('./apps/desktop/package.json').scripts['build:mac:huixin-production']) process.exit(1)"
           curl --fail --silent --show-error --retry 2 --max-time 20 "$HUIXIN_ORIGIN/api/health" | jq -e '.data.status == "ok"' >/dev/null
 
