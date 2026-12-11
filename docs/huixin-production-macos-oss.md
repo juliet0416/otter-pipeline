@@ -1,4 +1,8 @@
-# 汇芯正式 Mac 安装包发布
+# 汇芯正式 Mac 安装包与自动更新
+
+生产 Mac 客户端从汇芯 OSS 的 `electron/releases/latest/latest-mac.yml` 检查更新。清单同时列出两种架构的官网 DMG 和自动更新 ZIP。构建从已经通过公证的 DMG 中提取同一份签名应用，附上该应用的公证票据，再打包 ZIP。发布时先验证全部四个制品，再切换同一份清单。已开启 ZIP 更新的清单不能被只有 DMG 的旧构建覆盖。
+
+1.0.1 客户端内置的更新功能处于关闭状态。首次开启自动更新时，用户需要从官网下载较新的 DMG 覆盖安装一次。客户端沿用现有的自动检查、下载偏好和安装提示。
 
 先用 `Huixin Production macOS Build` 构建同一版本的 Apple Silicon 和 Intel DMG。签名、公证和制品校验成功后，打开 `Huixin Production macOS OSS Publish`，填入版本和两次成功构建的运行 ID。默认开启 `verify_only` 以校验两个私有制品。关闭它后，流水线会上传 DMG 到汇芯 OSS `huixi-dowload` 的 `electron/releases/v<version>/`，核对公开地址的分段读取和 SHA-256，最后更新 `electron/releases/latest/latest-mac.yml`。
 
