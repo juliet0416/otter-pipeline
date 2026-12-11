@@ -195,6 +195,12 @@ jobs:
           xcrun stapler staple "$installer"
           xcrun stapler validate "$installer"
 
+      - name: Archive the verified notarized Mac app
+        working-directory: source
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash ../scripts/verify-huixin-mac-installer.sh --archive-notarized-update
+
       - name: Save installer to private draft release
         working-directory: source
         env:
@@ -204,10 +210,13 @@ jobs:
           set -euo pipefail
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
           installer="$INSTALLER"
+          update="apps/desktop/dist/huixin_ottermind-${HUIXIN_VERSION}-${HUIXIN_ARCH}-mac.zip"
+          test -s "$update"
           digest="$(shasum -a 256 "$installer" | awk '{print $1}')"
+          update_digest="$(shasum -a 256 "$update" | awk '{print $1}')"
           tag="huixin-production-mac-v${HUIXIN_VERSION}-${HUIXIN_ARCH}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          notes="$(printf 'Source commit `%s`\n\nInstaller SHA-256 `%s`\n' "$HUIXIN_SOURCE_SHA" "$digest")"
-          url="$(gh release create "$tag" "$installer" --repo "$SOURCE_REPO" \
+          notes="$(printf 'Source commit `%s`\n\nInstaller SHA-256 `%s`\n\nUpdate ZIP SHA-256 `%s`\n' "$HUIXIN_SOURCE_SHA" "$digest" "$update_digest")"
+          url="$(gh release create "$tag" "$installer" "$update" --repo "$SOURCE_REPO" \
             --draft --prerelease --latest=false --target "$HUIXIN_SOURCE_SHA" \
             --title "汇芯ottermind ${HUIXIN_VERSION} ${HUIXIN_ARCH}" --notes "$notes")"
           printf 'Installer available in the [private draft release](%s).\n' "$url" >> "$GITHUB_STEP_SUMMARY"

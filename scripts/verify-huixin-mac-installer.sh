@@ -63,7 +63,15 @@ if [[ "$variant" == production ]]; then
   test "$(plutil -extract CFBundleDisplayName raw -o - "$helper/Contents/Info.plist")" = "$helper_name"
   test "$(plutil -extract CFBundleDisplayName raw -o - "$extension/Contents/Info.plist")" = "$helper_name"
 fi
-test ! -e "$app/Contents/Resources/app-update.yml"
+update_config="$app/Contents/Resources/app-update.yml"
+if [[ "$variant" == production && -f "$update_config" ]]; then
+  grep -Fxq 'provider: generic' "$update_config"
+  grep -Fxq 'url: https://huixi-dowload.oss-cn-beijing.aliyuncs.com/electron/releases/latest' "$update_config"
+  grep -Fxq 'channel: latest' "$update_config"
+  grep -Fxq 'updaterCacheDirName: ottermind-huixin-updater' "$update_config"
+else
+  test ! -e "$update_config"
+fi
 
 # Let Security.framework decode the signed entitlements on both XML and DER builds.
 swift - "$APPLE_TEAM_ID.$host_id" "$helper" "$extension" <<'SWIFT'
@@ -99,3 +107,20 @@ if (variant === 'production') {
   assert(!main.includes('https://test.ottermind.cn'), 'Huixin production must not embed the Huixin test origin');
 }
 NODE
+
+if [[ "${1:-}" == --archive-notarized-update ]]; then
+  test "$variant" = production
+  test -s "$update_config"
+  xcrun stapler validate "$installer"
+  archive_dir="$(mktemp -d "$RUNNER_TEMP/huixin-update.XXXXXX")"
+  trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount"; rm -rf -- "$archive_dir"' EXIT
+  update_app="$archive_dir/$app_name.app"
+  archive="apps/desktop/dist/huixin_ottermind-${HUIXIN_VERSION}-${arch}-mac.zip"
+  ditto "$app" "$update_app"
+  xcrun stapler staple "$update_app"
+  ditto -c -k --sequesterRsrc --keepParent "$update_app" "$archive"
+  ditto -x -k "$archive" "$archive_dir/verified"
+  archived_app="$archive_dir/verified/$app_name.app"
+  codesign --verify --strict --deep "$archived_app"
+  xcrun stapler validate "$archived_app"
+fi

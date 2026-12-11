@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import base64
 from io import BytesIO
 import json
 from pathlib import Path
@@ -59,6 +60,50 @@ class PublicationTests(TestCase):
         self.assertEqual(events, [*expected, f"{self.prefix}/latest-mac.yml", publisher.LATEST])
         for call in self.bucket.put_object_from_file.call_args_list + self.bucket.put_object.call_args_list:
             self.assertEqual(call.kwargs["headers"]["x-oss-object-acl"], "public-read")
+
+    def add_archives(self, *arches):
+        metadata = publisher.ASSETS / "verified.json"
+        verified = json.loads(metadata.read_text())
+        for arch in arches:
+            data = f"signed zip {arch}".encode()
+            (publisher.ASSETS / publisher.update_name(self.version, arch)).write_bytes(data)
+            verified[arch]["zip"] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        metadata.write_text(json.dumps(verified))
+
+    def test_publish_both_zip_archives_in_the_same_manifest_as_the_dmgs(self):
+        self.add_archives(*publisher.ARCHES)
+        promoted = []
+        self.bucket.put_object.side_effect = lambda key, body, **kw: promoted.append(body)
+        with patch.object(publisher, "read_site_manifest", side_effect=lambda: promoted[-1] if promoted else self.body), \
+             patch.object(publisher, "read_oss_manifest", side_effect=lambda *_: promoted[-1] if promoted else self.body), \
+             patch.object(publisher, "verify_download") as verify:
+            publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
+        self.assertEqual(verify.call_count, 4)
+        manifest = promoted[-1].decode()
+        self.assertEqual(manifest.count("  - url: "), 4)
+        for arch in publisher.ARCHES:
+            name = publisher.update_name(self.version, arch)
+            data = (publisher.ASSETS / name).read_bytes()
+            digest = base64.b64encode(hashlib.sha512(data).digest()).decode()
+            self.assertIn(f"/{name}\n    sha512: {digest}\n    size: {len(data)}", manifest)
+            self.assertIn(publisher.installer_name(self.version, arch), manifest)
+        self.assertIn(f"path: {publisher.PUBLIC}/{self.prefix}/{publisher.update_name(self.version, 'arm64')}", manifest)
+
+    def test_one_zip_cannot_replace_the_shared_manifest(self):
+        self.add_archives("arm64")
+        with patch.object(publisher, "read_site_manifest", return_value=self.body), \
+             patch.object(publisher, "read_oss_manifest", return_value=None):
+            with self.assertRaisesRegex(ValueError, "Both Mac architectures"):
+                publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
+        self.bucket.put_object_from_file.assert_not_called()
+
+    def test_dmg_only_release_cannot_remove_existing_auto_updates(self):
+        feed = self.body + b"  - url: https://example.com/existing-arm64-mac.zip\n"
+        with patch.object(publisher, "read_site_manifest", return_value=self.body), \
+             patch.object(publisher, "read_oss_manifest", return_value=feed):
+            with self.assertRaisesRegex(ValueError, "cannot replace an active Mac update feed"):
+                publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
+        self.bucket.put_object_from_file.assert_not_called()
 
     def test_retry_repairs_only_a_matching_private_installer(self):
         denied = HTTPError(f"{publisher.PUBLIC}/{self.keys[0]}", 403, "Forbidden", {}, None)

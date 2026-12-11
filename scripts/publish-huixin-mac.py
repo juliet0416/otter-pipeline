@@ -2,6 +2,7 @@
 """Promote verified Huixin Mac installers from draft releases to the dedicated OSS bucket."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ REQUIRED_STEPS = {
     "Notarize and staple disk image",
     "Save installer to private draft release",
 }
+UPDATE_ARCHIVE_STEP = "Archive the verified notarized Mac app"
 
 
 def gh_api(path):
@@ -53,16 +55,17 @@ def check_build(version, arch, run_id):
     ):
         raise ValueError(f"Run {run_id} is not a successful {arch} build of {version}")
     jobs = gh_api(f"{path}/attempts/{run['run_attempt']}/jobs")["jobs"]
-    if not any(
-        job["conclusion"] == "success" and REQUIRED_STEPS <= {
-            step["name"] for step in job["steps"] if step["conclusion"] == "success"
-        } for job in jobs
-    ):
+    successful_jobs = [
+        {step["name"] for step in job["steps"] if step["conclusion"] == "success"}
+        for job in jobs if job["conclusion"] == "success"
+    ]
+    steps = next((passed for passed in successful_jobs if REQUIRED_STEPS <= passed), None)
+    if steps is None:
         raise ValueError(f"Run {run_id} did not pass signature and notarization checks")
     tag = f"huixin-production-mac-v{version}"
     if title[1] is not None:
         tag += f"-{arch}"
-    return f"{tag}-{run_id}-{run['run_attempt']}", title[2]
+    return f"{tag}-{run_id}-{run['run_attempt']}", title[2], UPDATE_ARCHIVE_STEP in steps
 
 
 def find_releases(tags):
@@ -85,11 +88,18 @@ def installer_name(version, arch):
     return f"huixin_ottermind-{version}-{arch}.dmg"
 
 
-def sha256(stream):
-    digest = hashlib.sha256()
+def update_name(version, arch):
+    return f"huixin_ottermind-{version}-{arch}-mac.zip"
+
+
+def hash_stream(stream, digest):
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(chunk)
-    return digest.hexdigest()
+    return digest
+
+
+def sha256(stream):
+    return hash_stream(stream, hashlib.sha256()).hexdigest()
 
 
 def matches(path, size, digest):
@@ -101,24 +111,33 @@ def stage(version):
     if gh_api(f"repos/{SOURCE}")["visibility"] != "private":
         raise ValueError("Expected the private source repository")
     builds = {arch: check_build(version, arch, os.environ[f"HUIXIN_{arch.upper()}_RUN"]) for arch in ARCHES}
-    releases = find_releases({tag for tag, _ in builds.values()})
+    releases = find_releases({tag for tag, _, _ in builds.values()})
     ASSETS.mkdir(exist_ok=True)
     verified = {}
-    for arch, (tag, commit) in builds.items():
+    for arch, (tag, commit, has_update) in builds.items():
         release = releases[tag]
-        [asset] = [a for a in release["assets"] if a["state"] == "uploaded" and a["name"].endswith(f"-{version}-{arch}.dmg")]
-        digest = re.fullmatch(r"sha256:([0-9a-f]{64})", asset.get("digest") or "")
-        if release["target_commitish"] != commit or not digest or f"Installer SHA-256 `{digest[1]}`" not in release["body"]:
-            raise ValueError(f"Private release source or digest mismatch for {arch}")
-        path = ASSETS / installer_name(version, arch)
-        with path.open("wb") as destination:
-            subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
-                            f"repos/{SOURCE}/releases/assets/{asset['id']}"], stdout=destination, check=True)
-        if not matches(path, asset["size"], digest[1]):
-            raise ValueError(f"Downloaded {arch} installer does not match release metadata")
-        verified[arch] = {"size": asset["size"], "sha256": digest[1]}
-        print(f"Verified private release {arch}: {commit} {digest[1]}", flush=True)
+        if release["target_commitish"] != commit:
+            raise ValueError(f"Private release source mismatch for {arch}")
+        verified[arch] = stage_asset(release, f"-{version}-{arch}.dmg", installer_name(version, arch), "Installer")
+        if has_update:
+            archive = update_name(version, arch)
+            verified[arch]["zip"] = stage_asset(release, f"-{version}-{arch}-mac.zip", archive, "Update ZIP")
+        print(f"Verified private release {arch}: {commit}", flush=True)
     (ASSETS / "verified.json").write_text(json.dumps(verified))
+
+
+def stage_asset(release, suffix, name, label):
+    [asset] = [a for a in release["assets"] if a["state"] == "uploaded" and a["name"].endswith(suffix)]
+    digest = re.fullmatch(r"sha256:([0-9a-f]{64})", asset.get("digest") or "")
+    if not digest or f"{label} SHA-256 `{digest[1]}`" not in release["body"]:
+        raise ValueError(f"Private release digest mismatch for {name}")
+    path = ASSETS / name
+    with path.open("wb") as destination:
+        subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
+                        f"repos/{SOURCE}/releases/assets/{asset['id']}"], stdout=destination, check=True)
+    if not matches(path, asset["size"], digest[1]):
+        raise ValueError(f"Downloaded {name} does not match release metadata")
+    return {"size": asset["size"], "sha256": digest[1]}
 
 
 def verify_download(url, expected):
@@ -157,45 +176,67 @@ def version_key(manifest):
     return tuple(map(int, entry[1].split(b".")))
 
 
+def upload_verified(bucket, server_error, key, path, expected):
+    if not matches(path, expected["size"], expected["sha256"]):
+        raise ValueError(f"Staged Mac artifact changed: {path}")
+    content_type = "application/zip" if path.suffix == ".zip" else "application/x-apple-diskimage"
+    url = f"{PUBLIC}/{key}"
+    try:
+        bucket.put_object_from_file(key, str(path), headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "Content-Type": content_type,
+            "x-oss-object-acl": "public-read",
+            "x-oss-forbid-overwrite": "true",
+        })
+    except server_error as error:
+        if error.status != 409 or error.code not in ("FileAlreadyExists", "ObjectAlreadyExists"):
+            raise
+        try:
+            verify_download(url, expected)
+        except HTTPError as error:
+            if error.code != 403:
+                raise
+            # An interrupted release may have left a private object at this version.
+            existing = bucket.get_object(key)
+            if existing.content_length != expected["size"] or sha256(existing) != expected["sha256"]:
+                raise ValueError(f"Existing OSS object does not match the signed installer: {key}")
+            bucket.put_object_acl(key, "public-read")
+            verify_download(url, expected)
+    else:
+        verify_download(url, expected)
+    return url
+
+
 def publish(version, bucket, server_error, missing):
     requested = tuple(map(int, version.split(".")))
-    current = [read_site_manifest(), read_oss_manifest(bucket, missing)]
-    if any(requested < version_key(item) for item in current if item is not None):
+    current = [item for item in (read_site_manifest(), read_oss_manifest(bucket, missing)) if item is not None]
+    if any(requested < version_key(item) for item in current):
         raise ValueError("Refusing to replace the Mac manifest with an older version")
     verified = json.loads((ASSETS / "verified.json").read_text())
+    update_arches = [arch for arch in ARCHES if "zip" in verified[arch]]
+    if update_arches and update_arches != list(ARCHES):
+        raise ValueError("Both Mac architectures must supply a verified update ZIP")
+    if not update_arches and any(b"-mac.zip" in item for item in current):
+        raise ValueError("A DMG-only release cannot replace an active Mac update feed")
+
     version_prefix = f"{PREFIX}/v{version}"
+    artifacts = [(installer_name(version, arch), verified[arch]) for arch in ARCHES]
+    artifacts.extend((update_name(version, arch), verified[arch]["zip"]) for arch in update_arches)
     lines = [f"version: {version}", "files:"]
-    for arch in ARCHES:
-        expected = verified[arch]
-        path = ASSETS / installer_name(version, arch)
-        if not matches(path, expected["size"], expected["sha256"]):
-            raise ValueError(f"Staged installer changed: {path}")
-        key = f"{version_prefix}/{path.name}"
-        url = f"{PUBLIC}/{key}"
-        try:
-            bucket.put_object_from_file(key, str(path), headers={
-                "Cache-Control": "public, max-age=31536000, immutable",
-                "Content-Type": "application/x-apple-diskimage",
-                "x-oss-object-acl": "public-read",
-                "x-oss-forbid-overwrite": "true",
-            })
-        except server_error as error:
-            if error.status != 409 or error.code not in ("FileAlreadyExists", "ObjectAlreadyExists"):
-                raise
-            try:
-                verify_download(url, expected)
-            except HTTPError as error:
-                if error.code != 403:
-                    raise
-                # An interrupted release may have left a private object at this version.
-                existing = bucket.get_object(key)
-                if existing.content_length != expected["size"] or sha256(existing) != expected["sha256"]:
-                    raise ValueError(f"Existing OSS object does not match the signed installer: {key}")
-                bucket.put_object_acl(key, "public-read")
-                verify_download(url, expected)
-        else:
-            verify_download(url, expected)
+    first_update = None
+    for name, expected in artifacts:
+        path = ASSETS / name
+        url = upload_verified(bucket, server_error, f"{version_prefix}/{name}", path, expected)
         lines.append(f"  - url: {url}")
+        if update_arches:
+            with path.open("rb") as stream:
+                digest = base64.b64encode(hash_stream(stream, hashlib.sha512()).digest()).decode("ascii")
+            lines.extend((f"    sha512: {digest}", f"    size: {expected['size']}"))
+            if path.suffix == ".zip" and first_update is None:
+                first_update = (url, digest)
+    if first_update is not None:
+        url, digest = first_update
+        lines.extend((f"path: {url}", f"sha512: {digest}"))
 
     body = ("\n".join(lines) + "\n").encode()
     headers = {
