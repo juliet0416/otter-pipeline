@@ -143,8 +143,8 @@ jobs:
           [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$UNSIGNED_ID" =~ ^[0-9]+$ && "$UNSIGNED_SHA" =~ ^[0-9a-f]{64}$ ]]
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
           release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
-          tag="$(jq -er 'select(.draft)|.tag_name' <<< "$release")"
-          [[ "$tag" == "huixin-production-windows-v$HUIXIN_VERSION-$GITHUB_RUN_ID-"* ]]
+          jq -e --arg commit "$HUIXIN_SOURCE_SHA" --arg title "Huixin Production Windows $HUIXIN_VERSION (signing pending)" \
+            '.draft and .target_commitish==$commit and .name==$title' <<< "$release" > /dev/null
           jq -e --argjson id "$UNSIGNED_ID" --arg name "unsigned-$INSTALLER" --arg hash "sha256:$UNSIGNED_SHA" \
             'any(.assets[]; .id==$id and .name==$name and .digest==$hash)' <<< "$release" > /dev/null
           scratch="$(mktemp -d "$RUNNER_TEMP/huixin-production-sign.XXXXXX")"
@@ -208,8 +208,8 @@ jobs:
           [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$SIGNED_SHA" =~ ^[0-9a-f]{64}$ ]]
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
           release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
-          tag="$(jq -er 'select(.draft)|.tag_name' <<< "$release")"
-          [[ "$tag" == "huixin-production-windows-v$HUIXIN_VERSION-$GITHUB_RUN_ID-"* ]]
+          jq -e --arg commit "$HUIXIN_SOURCE_SHA" --argjson id "$UNSIGNED_ID" --arg name "unsigned-$INSTALLER" \
+            '.draft and .target_commitish==$commit and any(.assets[]; .id==$id and .name==$name)' <<< "$release" > /dev/null
           umask 077
           key="$(mktemp)"
           trap 'rm -f -- "$key"' EXIT
@@ -242,14 +242,41 @@ jobs:
           [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$UNSIGNED_ID" =~ ^[0-9]+$ && "$SIGNED_SHA" =~ ^[0-9a-f]{64}$ ]]
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
           release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
-          tag="$(jq -er 'select(.draft)|.tag_name' <<< "$release")"
-          [[ "$tag" == "huixin-production-windows-v$HUIXIN_VERSION-$GITHUB_RUN_ID-"* ]]
+          jq -e --arg commit "$HUIXIN_SOURCE_SHA" --argjson id "$UNSIGNED_ID" --arg name "unsigned-$INSTALLER" \
+            '.draft and .target_commitish==$commit and any(.assets[]; .id==$id and .name==$name)' <<< "$release" > /dev/null
           file="signed/$INSTALLER"
           printf '%s  %s\n' "$SIGNED_SHA" "$file" | sha256sum -c -
-          gh release upload "$tag" "$file" -R "$SOURCE_REPO" --clobber
-          release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
-          jq -e --arg name "$INSTALLER" --arg hash "sha256:$SIGNED_SHA" \
-            'any(.assets[]; .name==$name and .state=="uploaded" and .digest==$hash)' <<< "$release" > /dev/null
+          # GitHub can rename a draft tag to untagged-* after the signing job updates its body.
+          # Upload using the release ID and accept only the verified bytes.
+          jq -e --arg commit "$HUIXIN_SOURCE_SHA" --arg run "$GITHUB_RUN_ID" --arg digest "$SIGNED_SHA" \
+            '.body|fromjson|.commit==$commit and .run==$run and .sha256==$digest' <<< "$release" > /dev/null
+          if ! jq -e --arg name "$INSTALLER" 'any(.assets[]; .name==$name)' <<< "$release" > /dev/null; then
+            umask 077
+            scratch="$(mktemp -d)"
+            trap 'rm -rf -- "$scratch"' EXIT
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" > "$scratch/authorization"
+            if ! curl --fail --silent --show-error --connect-timeout 15 --max-time 600 \
+              -H @"$scratch/authorization" -H 'Accept: application/vnd.github+json' \
+              -H 'Content-Type: application/octet-stream' --data-binary @"$file" \
+              --output "$scratch/result.json" \
+              "https://uploads.github.com/repos/$SOURCE_REPO/releases/$RELEASE_ID/assets?name=$INSTALLER"; then
+              echo 'Upload acknowledgement failed. Checking the stored release asset.'
+            fi
+          fi
+          ready=false
+          for delay in 0 2 4 8 16; do
+            sleep "$delay"
+            release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
+            if jq -e --arg name "$INSTALLER" --arg hash "sha256:$SIGNED_SHA" \
+              '.draft and any(.assets[]; .name==$name and .state=="uploaded" and .digest==$hash)' <<< "$release" > /dev/null; then
+              ready=true
+              break
+            fi
+          done
+          if [[ "$ready" != true ]]; then
+            echo '::error::Private release still has no installer matching the verified signature and digest'
+            exit 1
+          fi
           while read -r id; do
             [[ "$id" =~ ^[0-9]+$ ]]
             gh api -X DELETE "repos/$SOURCE_REPO/releases/assets/$id"
