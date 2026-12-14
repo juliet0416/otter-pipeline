@@ -163,9 +163,10 @@ jobs:
           key="$scratch/transport.key"
           node scripts/huixin-windows-transport.mjs encrypt "$file" "$encrypted" "$key"
           # Only the private source repository holds the per-run key.
-          jq -n --arg commit "$HUIXIN_SOURCE_SHA" --arg run "$GITHUB_RUN_ID" \
+          # GitHub can replace a draft's tag with untagged-* on a body-only PATCH.
+          jq -n --arg tag "$tag" --arg commit "$HUIXIN_SOURCE_SHA" --arg run "$GITHUB_RUN_ID" \
             --arg sha256 "$digest" --rawfile key "$key" \
-            '{body:({commit:$commit,run:$run,sha256:$sha256,key:$key}|tojson)}' \
+            '{draft:true,tag_name:$tag,target_commitish:$commit,body:({commit:$commit,run:$run,sha256:$sha256,key:$key}|tojson)}' \
             | gh api --silent -X PATCH "repos/$SOURCE_REPO/releases/$RELEASE_ID" --input -
           printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf 'path=%s\n' "$encrypted" >> "$GITHUB_OUTPUT"
@@ -238,6 +239,10 @@ jobs:
             '.assets[]|select(.id==$unsigned and .name==$name)|.id' <<< "$release")
           notes="$(printf 'Source commit `%s`\n\nProduction origin %s\n\nInstaller SHA-256 `%s`\n' \
             "$HUIXIN_SOURCE_SHA" "$HUIXIN_ORIGIN" "$SIGNED_SHA")"
+          # A verification-only retry promotes the same draft under its successful attempt.
           url="$(gh api -X PATCH "repos/$SOURCE_REPO/releases/$RELEASE_ID" \
+            -F draft=true -f tag_name="$RELEASE_TAG" -f target_commitish="$HUIXIN_SOURCE_SHA" \
             -f name="Huixin Production Windows $HUIXIN_VERSION" -f body="$notes" --jq .html_url)"
+          gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID" | jq -e --arg tag "$RELEASE_TAG" \
+            --arg commit "$HUIXIN_SOURCE_SHA" '.draft and .tag_name==$tag and .target_commitish==$commit' >/dev/null
           printf 'Verified installer: [private draft release](%s).\n' "$url" >> "$GITHUB_STEP_SUMMARY"
