@@ -1,5 +1,5 @@
 name: Huixin Production Windows Build
-run-name: Huixin Production Windows v${{ inputs.version }} @ ${{ inputs.source_sha }}
+run-name: Huixin Production Windows v${{ inputs.version }} @ ${{ inputs.source_sha }} ${{ inputs.build_only && '[build-only]' || '[auto-publish]' }}
 
 on:
   workflow_dispatch:
@@ -12,6 +12,10 @@ on:
         description: Installer version (major.minor.patch)
         required: true
         type: string
+      build_only:
+        description: Build only (skip automatic production release after verification)
+        type: boolean
+        default: false
 
 permissions:
   contents: read

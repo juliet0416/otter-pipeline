@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
@@ -99,16 +100,56 @@ class WindowsPublicationTests(TestCase):
             self.publish()
         self.bucket.put_object_from_file.assert_not_called()
 
-    def test_requires_current_build_checks(self):
-        run = {
-            "display_title": "Huixin Production Windows v1.0.6 @ " + "a" * 40,
+    def build(self, marker=" [auto-publish]"):
+        return {
+            "display_title": f"Huixin Production Windows v{self.version} @ " + "a" * 40 + marker,
             "path": ".github/workflows/huixin-production-windows.yml",
             "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "run_attempt": 2,
         }
+
+    def test_automatic_publication_uses_verified_version_and_attempt(self):
+        env = self.assets / "env"
+        checks = [{"name": name, "conclusion": "success"} for name in windows.REQUIRED_STEPS]
+        jobs = {"jobs": [{"conclusion": "success", "steps": checks}]}
+        tag = "huixin-production-windows-v1.0.6-1234-2"
+        draft = {"target_commitish": "a" * 40, "assets": [{"name": "ottermind-huixin-1.0.6-setup.exe"}]}
+        self.mock(windows, "gh_api", Mock(side_effect=[{"visibility": "private"}, self.build(), jobs]))
+        self.mock(windows, "find_releases", Mock(return_value={tag: draft}))
+        self.mock(windows, "stage_asset", Mock(return_value=self.meta))
+        with patch.dict(os.environ, {
+            "GITHUB_EVENT_NAME": "workflow_run", "HUIXIN_WINDOWS_RUN": "1234",
+            "HUIXIN_BUILD_ATTEMPT": "2", "GITHUB_ENV": str(env),
+        }):
+            windows.stage("")
+        self.assertEqual(env.read_text(), "HUIXIN_VERSION=1.0.6\n")
+        windows.find_releases.assert_called_once_with({tag})
+
+    def test_automatic_publication_rejects_ineligible_builds(self):
+        for run in [
+            self.build(" [build-only]"), self.build(""), dict(self.build(), conclusion="failure"),
+            dict(self.build(), event="pull_request"), dict(self.build(), head_branch="test"),
+            dict(self.build(), run_attempt=3), dict(self.build(), path="another-workflow.yml"),
+        ]:
+            with self.subTest(run=run), patch.object(windows, "gh_api", return_value=run):
+                with self.assertRaises(ValueError):
+                    windows.check_build("", "1234", automatic_attempt="2")
+
+    def test_build_only_can_still_be_promoted_manually_for_the_exact_version(self):
+        checks = [{"name": name, "conclusion": "success"} for name in windows.REQUIRED_STEPS]
+        jobs = {"jobs": [{"conclusion": "success", "steps": checks}]}
+        run = self.build(" [build-only]")
+        with patch.object(windows, "gh_api", side_effect=[run, jobs, run]):
+            self.assertEqual(windows.check_build(self.version, "1234")[2], self.version)
+            with self.assertRaisesRegex(ValueError, "version"):
+                windows.check_build("1.0.7", "1234")
+
+    def test_requires_current_build_checks(self):
+        run = self.build("")
         checks = [{"name": name, "conclusion": "success"} for name in windows.REQUIRED_STEPS]
         jobs = {"jobs": [{"conclusion": "success", "steps": checks}]}
         with patch.object(windows, "gh_api", side_effect=[run, jobs, run, jobs]):
-            tag, _ = windows.check_build(self.version, "1234")
+            tag, _, version = windows.check_build(self.version, "1234")
+            self.assertEqual(version, self.version)
             self.assertEqual(tag, "huixin-production-windows-v1.0.6-1234-2")
             checks.pop()
             with self.assertRaisesRegex(ValueError, "signing"):

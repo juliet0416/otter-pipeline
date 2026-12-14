@@ -1,7 +1,11 @@
 name: Huixin Production Windows OSS Publish
-run-name: Publish Huixin Windows v${{ inputs.version }} to OSS
+run-name: Huixin Windows OSS - ${{ github.event_name == 'workflow_run' && format('Build {0}', github.event.workflow_run.id) || format('v{0} (verify only = {1})', inputs.version, inputs.verify_only) }}
 
 on:
+  workflow_run:
+    workflows: [Huixin Production Windows Build]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -21,19 +25,26 @@ permissions:
   contents: read
   actions: read
 
-concurrency:
-  group: huixin-production-windows-oss
-  cancel-in-progress: false
-
 jobs:
   publish:
-    if: github.repository == 'juliet0416/otter-pipeline' && github.ref == 'refs/heads/main'
+    # Accept only opted-in builds from the production workflow on this repository.
+    if: >-
+      github.repository == 'juliet0416/otter-pipeline' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.conclusion == 'success' &&
+        endsWith(github.event.workflow_run.display_title, ' [auto-publish]')))
+    concurrency:
+      group: huixin-production-windows-oss
+      cancel-in-progress: false
     runs-on: windows-2022
     timeout-minutes: 35
     env:
       HUIXIN_WINDOWS_PUBLISHER: "\u7231\u736d\u79d1\u6280\uff08\u676d\u5dde\uff09\u6709\u9650\u516c\u53f8"
       HUIXIN_VERSION: ${{ inputs.version }}
-      HUIXIN_WINDOWS_RUN: ${{ inputs.windows_run }}
+      HUIXIN_WINDOWS_RUN: ${{ github.event.workflow_run.id || inputs.windows_run }}
+      HUIXIN_BUILD_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,6 +52,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check publication guards
+        run: python -B scripts/test-huixin-windows-publication.py > $null
       - name: Fetch and verify the signed private installer
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
@@ -52,7 +65,7 @@ jobs:
           $installer = 'huixin-windows-assets/huixin_ottermind-{0}-setup.exe' -f $env:HUIXIN_VERSION
           ./scripts/verify-huixin-installer.ps1 -InstallerPath $installer
       - name: Publish installer and switch the Windows download manifest
-        if: inputs.verify_only == false
+        if: github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.verify_only == false)
         shell: bash
         env:
           OSS_ACCESS_KEY_ID: ${{ secrets.HUIXIN_DOWNLOAD_OSS_ACCESS_KEY_ID }}

@@ -9,9 +9,9 @@
 
 ## 发布
 
-1. 在 main 手动启动 Huixin Production Windows Build，输入 source_sha 和递增的三段版本号。构建、签名和验签全部通过后，私有草稿只保留签名后的 NSIS 安装包。若仅验包失败且加密制品仍在有效期内，可单独重试验包。最终草稿标签与成功验包的运行尝试编号一致。
-2. 在 main 打开 Huixin Production Windows OSS Publish，提供同一版本号和上一步的 windows_run。默认 verify_only 开启，仅核对来源、摘要、签名、时间戳、发布者和版本，不写 OSS。
-3. 完成发布确认后，用相同输入关闭 verify_only。流水线对最终签名包计算 SHA-512，上传到独立版本目录，校验公开分段下载及完整 SHA-256，最后切换 Windows 清单。不要使用签名前生成的摘要或差分文件。
+1. 在 main 启动 Huixin Production Windows Build，输入 source_sha 和递增的三段版本号。**默认验签后自动上线**。仅需内部验收时勾选 Build only（build_only），此时保留私有安装包，跳过公开发布。
+2. 构建验签通过后，带 [auto-publish] 标记的成功运行会自动触发 Huixin Production Windows OSS Publish。发布流程根据运行编号和尝试编号校验来源、版本、草稿和摘要，重新下载并验证签名、时间戳及发布者。对最终签名包计算 SHA-512，先验证公开分段下载及完整 SHA-256，最后切换 Windows 清单。打包成功后还需确认发布任务成功。
+3. 仅打包、旧版构建或自动发布失败时，可手动启动 Huixin Production Windows OSS Publish，提供同一版本和成功构建的 windows_run。手动入口默认 verify_only 开启，仅进行校验。关闭后才写入 OSS。若仅验包失败且加密制品仍在有效期内，可单独重试验包。最终草稿标签与成功验包的运行尝试编号一致。
 4. 核对 OSS 和两台应用机的清单，确认版本、URL、摘要及文件大小一致。官网服务端可能缓存 600 秒。Mac 的 latest-mac.yml 应保持不变。
 5. 同版本只允许复用相同字节。若切换后的公开校验失败，先核对实际清单，再决定重试或恢复上一版本目录保存的清单。恢复清单只能阻止后续发现，已安装有问题版本的用户需要更高版本的修复包。
 
