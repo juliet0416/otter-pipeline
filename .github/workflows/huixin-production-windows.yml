@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Full commit SHA from the Huixin Windows development branch
+        description: Full commit SHA reachable from enterprise
         required: true
         type: string
       version:
@@ -25,6 +25,7 @@ env:
   HUIXIN_SOURCE_SHA: ${{ inputs.source_sha }}
   HUIXIN_VERSION: ${{ inputs.version }}
   HUIXIN_WINDOWS_PRODUCTION: '1'
+  HUIXIN_WINDOWS_PUBLISHER: "\u7231\u736d\u79d1\u6280\uff08\u676d\u5dde\uff09\u6709\u9650\u516c\u53f8"
   RELEASE_TAG: huixin-production-windows-v${{ inputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
   INSTALLER: ottermind-huixin-${{ inputs.version }}-setup.exe
   HUIXIN_ORIGIN: https://huixin.ottermind.cn
@@ -53,7 +54,7 @@ jobs:
           IFS=. read -r major minor patch <<< "$HUIXIN_VERSION"
           (( major <= 65535 && minor <= 65535 && patch <= 65535 ))
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
-          head="$(gh api "repos/$SOURCE_REPO/branches/feat%2Fenterprise-windows-cloud-files" --jq .commit.sha)"
+          head="$(gh api "repos/$SOURCE_REPO/branches/enterprise" --jq .commit.sha)"
           status="$(gh api "repos/$SOURCE_REPO/compare/$HUIXIN_SOURCE_SHA...$head" --jq .status)"
           [[ "$status" == identical || "$status" == ahead ]]
           curl --fail --silent --show-error --retry 2 --max-time 20 "$HUIXIN_ORIGIN/api/health" -o /dev/null
@@ -76,9 +77,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HUIXIN_SOURCE_SHA"
-          grep -Fxq VITE_DESKTOP_SCHEME=ottermind .env.production
+          grep -Fxq "PUBLIC_URL=$HUIXIN_ORIGIN" scripts/enterprise-deploy/production.public.env
+          # AuthConfirm defaults to ottermind when no explicit scheme is set.
+          node -e "const env = require('node:util').parseEnv(require('node:fs').readFileSync('.env.production', 'utf8')); if ((env.VITE_DESKTOP_SCHEME?.trim() || 'ottermind') !== 'ottermind') throw Error('Unexpected desktop scheme')"
           bun install --frozen-lockfile
-          bun --cwd packages/types run build
+          bun run --cwd packages/types build
+          node --test apps/desktop/scripts/huixin-updates.test.mjs
           node ../scripts/prepare-huixin-windows.mjs
       - name: Build Windows x64 offline installer
         working-directory: source/apps/desktop
@@ -110,7 +114,7 @@ jobs:
             -F draft=true --jq .id)"
           [[ "$release_id" =~ ^[0-9]+$ ]]
           gh release upload "$RELEASE_TAG" "$unsigned" -R "$SOURCE_REPO"
-          asset_id="$(gh api "repos/$SOURCE_REPO/releases/$release_id" | jq -er \
+          asset_id="$(gh api "repos/$SOURCE_REPO/releases/$release_id" | jq -ber \
             --arg name "unsigned-$INSTALLER" --arg hash "sha256:$digest" \
             '.assets[]|select(.name==$name and .digest==$hash)|.id')"
           [[ "$asset_id" =~ ^[0-9]+$ ]]
@@ -206,33 +210,10 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$SIGNED_SHA" =~ ^[0-9a-f]{64}$ ]]
-          test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
-          release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
-          tag="$(jq -er 'select(.draft)|.tag_name' <<< "$release")"
-          [[ "$tag" == "huixin-production-windows-v$HUIXIN_VERSION-$GITHUB_RUN_ID-"* ]]
-          umask 077
-          key="$(mktemp)"
-          trap 'rm -f -- "$key"' EXIT
-          jq -er --arg commit "$HUIXIN_SOURCE_SHA" --arg run "$GITHUB_RUN_ID" \
-            --arg digest "$SIGNED_SHA" \
-            '.body|fromjson|select(.commit==$commit and .run==$run and .sha256==$digest)|.key' \
-            <<< "$release" > "$key"
-          shopt -s nullglob
-          envelopes=(sealed/huixin-sealed-"$GITHUB_RUN_ID"-*.bin)
-          (( ${#envelopes[@]} == 1 ))
-          mkdir signed
-          file="signed/$INSTALLER"
-          node scripts/huixin-windows-transport.mjs decrypt "${envelopes[0]}" "$file" "$key"
-          printf '%s  %s\n' "$SIGNED_SHA" "$file" | sha256sum -c -
-      - name: Verify Authenticode and timestamp
+          node scripts/unseal-huixin-windows.mjs
+      - name: Verify Authenticode, publisher and timestamp
         shell: pwsh
-        run: |
-          $path = Join-Path 'signed' $env:INSTALLER
-          $signature = Get-AuthenticodeSignature -LiteralPath $path
-          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
-            throw "Invalid or un-timestamped installer signature: $($signature.Status)"
-          }
-          Write-Host "Verified Authenticode signer: $($signature.SignerCertificate.Subject)"
+        run: ./scripts/verify-huixin-installer.ps1 -InstallerPath (Join-Path 'signed' $env:INSTALLER)
       - name: Retain only the verified installer in the private draft
         shell: bash
         env:
@@ -242,7 +223,7 @@ jobs:
           [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$UNSIGNED_ID" =~ ^[0-9]+$ && "$SIGNED_SHA" =~ ^[0-9a-f]{64}$ ]]
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
           release="$(gh api "repos/$SOURCE_REPO/releases/$RELEASE_ID")"
-          tag="$(jq -er 'select(.draft)|.tag_name' <<< "$release")"
+          tag="$(jq -ber 'select(.draft)|.tag_name' <<< "$release")"
           [[ "$tag" == "huixin-production-windows-v$HUIXIN_VERSION-$GITHUB_RUN_ID-"* ]]
           file="signed/$INSTALLER"
           printf '%s  %s\n' "$SIGNED_SHA" "$file" | sha256sum -c -
@@ -253,7 +234,7 @@ jobs:
           while read -r id; do
             [[ "$id" =~ ^[0-9]+$ ]]
             gh api -X DELETE "repos/$SOURCE_REPO/releases/assets/$id"
-          done < <(jq -r --argjson unsigned "$UNSIGNED_ID" --arg name "unsigned-$INSTALLER" \
+          done < <(jq -br --argjson unsigned "$UNSIGNED_ID" --arg name "unsigned-$INSTALLER" \
             '.assets[]|select(.id==$unsigned and .name==$name)|.id' <<< "$release")
           notes="$(printf 'Source commit `%s`\n\nProduction origin %s\n\nInstaller SHA-256 `%s`\n' \
             "$HUIXIN_SOURCE_SHA" "$HUIXIN_ORIGIN" "$SIGNED_SHA")"

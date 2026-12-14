@@ -1,3 +1,4 @@
+import huixin_release
 import hashlib
 import importlib.util
 import base64
@@ -44,7 +45,7 @@ class PublicationTests(TestCase):
         (assets / "verified.json").write_text(json.dumps(verified))
         self.body = (
             "version: 1.0.1\nfiles:\n" +
-            "".join(f"  - url: {publisher.PUBLIC}/{key}\n" for key in self.keys)
+            "".join(f"  - url: {huixin_release.PUBLIC}/{key}\n" for key in self.keys)
         ).encode()
         self.bucket = Mock()
 
@@ -54,9 +55,9 @@ class PublicationTests(TestCase):
         self.bucket.put_object.side_effect = lambda key, *args, **kwargs: events.append(key)
         with patch.object(publisher, "read_site_manifest", side_effect=[b"version: 1.0.0\n", self.body]), \
              patch.object(publisher, "read_oss_manifest", side_effect=[None, self.body]), \
-             patch.object(publisher, "verify_download", side_effect=lambda url, _: events.append(url)):
+             patch.object(huixin_release, "verify_download", side_effect=lambda url, _: events.append(url)):
             publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
-        expected = [event for key in self.keys for event in (key, f"{publisher.PUBLIC}/{key}")]
+        expected = [event for key in self.keys for event in (key, f"{huixin_release.PUBLIC}/{key}")]
         self.assertEqual(events, [*expected, f"{self.prefix}/latest-mac.yml", publisher.LATEST])
         for call in self.bucket.put_object_from_file.call_args_list + self.bucket.put_object.call_args_list:
             self.assertEqual(call.kwargs["headers"]["x-oss-object-acl"], "public-read")
@@ -76,7 +77,7 @@ class PublicationTests(TestCase):
         self.bucket.put_object.side_effect = lambda key, body, **kw: promoted.append(body)
         with patch.object(publisher, "read_site_manifest", side_effect=lambda: promoted[-1] if promoted else self.body), \
              patch.object(publisher, "read_oss_manifest", side_effect=lambda *_: promoted[-1] if promoted else self.body), \
-             patch.object(publisher, "verify_download") as verify:
+             patch.object(huixin_release, "verify_download") as verify:
             publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
         self.assertEqual(verify.call_count, 4)
         manifest = promoted[-1].decode()
@@ -87,7 +88,7 @@ class PublicationTests(TestCase):
             digest = base64.b64encode(hashlib.sha512(data).digest()).decode()
             self.assertIn(f"/{name}\n    sha512: {digest}\n    size: {len(data)}", manifest)
             self.assertIn(publisher.installer_name(self.version, arch), manifest)
-        self.assertIn(f"path: {publisher.PUBLIC}/{self.prefix}/{publisher.update_name(self.version, 'arm64')}", manifest)
+        self.assertIn(f"path: {huixin_release.PUBLIC}/{self.prefix}/{publisher.update_name(self.version, 'arm64')}", manifest)
 
     def test_one_zip_cannot_replace_the_shared_manifest(self):
         self.add_archives("arm64")
@@ -106,26 +107,26 @@ class PublicationTests(TestCase):
         self.bucket.put_object_from_file.assert_not_called()
 
     def test_retry_repairs_only_a_matching_private_installer(self):
-        denied = HTTPError(f"{publisher.PUBLIC}/{self.keys[0]}", 403, "Forbidden", {}, None)
+        denied = HTTPError(f"{huixin_release.PUBLIC}/{self.keys[0]}", 403, "Forbidden", {}, None)
         self.bucket.put_object_from_file.side_effect = [AlreadyExists, None]
         existing = BytesIO(b"arm64")
         existing.content_length = len(b"arm64")
         self.bucket.get_object.return_value = existing
         with patch.object(publisher, "read_site_manifest", side_effect=[b"version: 1.0.1\n", self.body]), \
              patch.object(publisher, "read_oss_manifest", side_effect=[None, self.body]), \
-             patch.object(publisher, "verify_download", side_effect=[denied, None, None]):
+             patch.object(huixin_release, "verify_download", side_effect=[denied, None, None]):
             publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
         self.bucket.put_object_acl.assert_called_once_with(self.keys[0], "public-read")
 
     def test_retry_preserves_private_acl_for_a_mismatched_installer(self):
-        denied = HTTPError(f"{publisher.PUBLIC}/{self.keys[0]}", 403, "Forbidden", {}, None)
+        denied = HTTPError(f"{huixin_release.PUBLIC}/{self.keys[0]}", 403, "Forbidden", {}, None)
         self.bucket.put_object_from_file.side_effect = AlreadyExists
         existing = BytesIO(b"wrong")
         existing.content_length = len(b"arm64")
         self.bucket.get_object.return_value = existing
         with patch.object(publisher, "read_site_manifest", return_value=b"version: 1.0.1\n"), \
              patch.object(publisher, "read_oss_manifest", return_value=None), \
-             patch.object(publisher, "verify_download", side_effect=denied):
+             patch.object(huixin_release, "verify_download", side_effect=denied):
             with self.assertRaisesRegex(ValueError, "does not match the signed installer"):
                 publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
         self.bucket.put_object_acl.assert_not_called()
@@ -145,7 +146,7 @@ class PublicationTests(TestCase):
         self.bucket.put_object_from_file.side_effect = AlreadyExists
         with patch.object(publisher, "read_site_manifest", return_value=b"version: 1.0.0\n"), \
              patch.object(publisher, "read_oss_manifest", return_value=None), \
-             patch.object(publisher, "verify_download", side_effect=ValueError("mismatched bytes")):
+             patch.object(huixin_release, "verify_download", side_effect=ValueError("mismatched bytes")):
             with self.assertRaisesRegex(ValueError, "mismatched bytes"):
                 publisher.publish(self.version, self.bucket, AlreadyExists, NoSuchKey)
         self.bucket.put_object.assert_not_called()

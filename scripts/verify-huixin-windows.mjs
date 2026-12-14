@@ -21,7 +21,7 @@ function verifyX64Application(path) {
 }
 verifyX64Application(resolve(app, product + '.exe'));
 verifyX64Application(resolve(app, 'resources/cloud-files/OtterDriveProvider.exe'));
-assert(!existsSync(resolve(app, 'resources/app-update.yml')), 'Unexpected auto-update feed');
+const feedPath = resolve(app, 'resources/app-update.yml');
 
 const require = createRequire(resolve('apps/desktop/package.json'));
 const asar = require('@electron/asar');
@@ -34,7 +34,22 @@ if (production) {
   const config = JSON.parse(readFileSync(resolve('apps/desktop/out/cloud-files-build/enterprise-builder.json'), 'utf8'));
   assert.equal(config.appId, 'com.ottermind.enterprise.huixin');
   assert.equal(config.win.executableName, product);
-  assert.equal(config.publish, null);
+  const publisher = process.env.HUIXIN_WINDOWS_PUBLISHER;
+  assert(publisher, 'Missing Windows publisher');
+  const feed = {
+    provider: 'generic',
+    url: 'https://huixi-dowload.oss-cn-beijing.aliyuncs.com/electron/releases/latest',
+    channel: 'latest',
+    publisherName: [publisher],
+  };
+  assert.deepEqual(config.publish, feed);
+  assert.equal(config.nsis.perMachine, false);
+  assert.equal(config.nsis.allowElevation, false);
+  const updaterRequire = createRequire(require.resolve('electron-updater'));
+  const packaged = updaterRequire('js-yaml').load(readFileSync(feedPath, 'utf8'));
+  for (const [key, value] of Object.entries(feed)) {
+    assert.deepEqual(packaged[key], value, 'Unexpected packaged update setting: ' + key);
+  }
   assert(main.includes('https://huixin.ottermind.cn'), 'Missing Huixin production server');
   assert(main.includes(config.appId), 'Missing production app ID');
   assert(main.includes(product), 'Missing production storage profile');
@@ -47,6 +62,7 @@ if (production) {
   }
   assert(existsSync(resolve(app, 'resources/windows-runtime/node/node_modules/npm/bin/npm-cli.js')), 'Missing packaged npm');
 } else {
+  assert(!existsSync(feedPath), 'Unexpected test auto-update feed');
   assert(main.includes('https://test.ottermind.cn'), 'Missing Huixin test server');
   assert(main.includes('com.ottermind.huixin.test'), 'Missing Huixin app ID');
   assert(main.includes('ottermind-huixin-test'), 'Missing Huixin protocol');

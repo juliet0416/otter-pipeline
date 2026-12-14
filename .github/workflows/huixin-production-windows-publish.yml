@@ -1,0 +1,62 @@
+name: Huixin Production Windows OSS Publish
+run-name: Publish Huixin Windows v${{ inputs.version }} to OSS
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Installer version (major.minor.patch)
+        required: true
+        type: string
+      windows_run:
+        description: Successful Huixin Production Windows build run ID
+        required: true
+        type: string
+      verify_only:
+        description: Verify the private installer without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: huixin-production-windows-oss
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'juliet0416/otter-pipeline' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      HUIXIN_WINDOWS_PUBLISHER: "\u7231\u736d\u79d1\u6280\uff08\u676d\u5dde\uff09\u6709\u9650\u516c\u53f8"
+      HUIXIN_VERSION: ${{ inputs.version }}
+      HUIXIN_WINDOWS_RUN: ${{ inputs.windows_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify the signed private installer
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
+          PIPELINE_GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish-huixin-windows.py stage
+      - name: Recheck Authenticode on the downloaded draft asset
+        shell: pwsh
+        run: |
+          $installer = 'huixin-windows-assets/huixin_ottermind-{0}-setup.exe' -f $env:HUIXIN_VERSION
+          ./scripts/verify-huixin-installer.ps1 -InstallerPath $installer
+      - name: Publish installer and switch the Windows download manifest
+        if: inputs.verify_only == false
+        shell: bash
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.HUIXIN_DOWNLOAD_OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.HUIXIN_DOWNLOAD_OSS_ACCESS_KEY_SECRET }}
+        run: |
+          python -m pip install oss2==2.19.1
+          python scripts/publish-huixin-windows.py publish
