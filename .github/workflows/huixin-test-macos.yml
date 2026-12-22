@@ -8,6 +8,13 @@ on:
         description: Full SHA of the enterprise commit deployed to Huixin test
         required: true
         type: string
+      source_channel:
+        description: Allowed source branch
+        type: choice
+        default: enterprise-test
+        options:
+          - enterprise-test
+          - enterprise
       version:
         description: Huixin test installer version (major.minor.patch)
         required: true
@@ -40,15 +47,24 @@ jobs:
       - name: Verify requested enterprise commit
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_PAT }}
+          SOURCE_CHANNEL: ${{ inputs.source_channel }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$HUIXIN_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$HUIXIN_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
-          status="$(gh api "repos/$SOURCE_REPO/compare/$HUIXIN_SOURCE_SHA...enterprise" --jq .status)"
+          case "$SOURCE_CHANNEL" in
+            enterprise-test) branch=enterprise-test ;;
+            enterprise) branch=enterprise ;;
+            *)
+              echo "::error::Unsupported source_channel: $SOURCE_CHANNEL"
+              exit 1
+              ;;
+          esac
+          status="$(gh api "repos/$SOURCE_REPO/compare/$HUIXIN_SOURCE_SHA...$branch" --jq .status)"
           if [[ "$status" != identical && "$status" != ahead ]]; then
-            echo "::error::The requested commit is not reachable from enterprise."
+            echo "::error::The requested commit is not reachable from $branch."
             exit 1
           fi
 

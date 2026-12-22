@@ -14,6 +14,7 @@ on:
         default: windows-dev
         options:
           - enterprise
+          - enterprise-test
           - windows-dev
       version:
         description: Installer version (major.minor.patch)
@@ -65,6 +66,7 @@ jobs:
           test "$(gh api "repos/$SOURCE_REPO" --jq .visibility)" = private
           case "$SOURCE_CHANNEL" in
             enterprise) branch=enterprise ;;
+            enterprise-test) branch=enterprise-test ;;
             windows-dev) branch=feat%2Fenterprise-windows-cloud-files ;;
             *) exit 1 ;;
           esac
