@@ -74,7 +74,8 @@ jobs:
           node-version: '22'
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.3.6'
+          # Bun 1.3.6 baseline can execute AVX during PNG reads on non-AVX CPUs (oven-sh/bun#26136).
+          bun-version: '1.3.10'
       - name: Prepare dependencies
         working-directory: source
         shell: bash
