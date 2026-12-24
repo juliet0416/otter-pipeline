@@ -1,0 +1,54 @@
+name: Huixin Windows CPU Check
+on:
+  push:
+    branches: ['codex/huixin-cpu-check-402bce5252']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-sidecar-cpu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tremont:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      # Intel SDE 10.17.0. The SHA512 is of the .tar.xz kit, checked against
+      # Intel's detached CMS signature (signer: Intel Corporation, Sectigo CA).
+      SDE_URL: https://downloadmirror.intel.com/934942/sde-external-10.17.0-2026-12-02-win.tar.xz
+      SDE_SHA512: 3d1e79e3c3506664eedcddd7d7c107a6806beb25ed5d21ec10a389af19f25c487cabd1d722dfeafac0741578b28a94dd7af178fe5bc837363cf4ada29b17104f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: OtterMind/ottermind
+          ref: 402bce5252280748474f19eddad129add652a564
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          persist-credentials: false
+      - name: Verify source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "402bce5252280748474f19eddad129add652a564"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # Match both Huixin Windows installer workflows.
+          bun-version: '1.3.10'
+      - name: Unit tests for the sidecar compile settings
+        run: node --test apps/desktop/scripts/sidecar-build.test.mjs
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Build workspace packages the sidecar imports
+        run: bun run --cwd packages/protocol build
+      - name: Download Intel SDE
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 2 --output sde.tar.xz "$SDE_URL"
+          echo "$SDE_SHA512  sde.tar.xz" | sha512sum --check -
+          mkdir sde
+          tar --force-local -xJf sde.tar.xz -C sde --strip-components=1
+      - name: Check sidecar startup and PNG reads on an emulated CPU without AVX
+        run: node apps/desktop/scripts/check-sidecar-cpu.mjs --sde "${{ runner.temp }}\sde\sde.exe"
